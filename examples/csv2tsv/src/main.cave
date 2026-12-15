@@ -1,0 +1,58 @@
+// csv2tsv — convert CSV on standard input to tab-separated values on
+// standard output.
+//
+// Input is read leniently in 64 KiB pieces and output is written as it
+// fills, so memory use does not grow with the input. A field that holds a
+// tab, a quote or a line break is written in quotes (the `tsv()` dialect),
+// so the output converts back without loss.
+//
+// Exit status: 0, or 1 when reading or writing fails or a limit is exceeded.
+
+fn zeroed(n: i32) -> bytes {
+    var b: bytes = seq_new()
+    for i in 0..n {
+        push(b, 0)
+    }
+    return b
+}
+
+fn main() -> i32 {
+    var buf = zeroed(65536)
+    var r = strata::reader_new(strata::csv())
+    var w = strata::writer_new(strata::tsv())
+    var rec = strata::record_new()
+    var out: bytes = seq_new()
+    var at_end = false
+    while !at_end {
+        let n = fs::read(0, &mut buf)
+        if n < 0 {
+            let e = fs::write_str(2, "csv2tsv: read error\n")
+            return 1
+        }
+        at_end = n == 0
+        var more = true
+        while more {
+            match strata::read_record(&mut r, buf[0:n], at_end, &mut rec) {
+                Row => { strata::write_record(&mut w, &mut out, &rec) }
+                NeedMore => { more = false }
+                End => { more = false }
+                Failed(e) => {
+                    var msg: bytes = seq_new()
+                    std::append_str(&mut msg, "csv2tsv: ")
+                    strata::append_error(&mut msg, e)
+                    push(msg, '\n')
+                    let x = fs::write_all(2, &msg)
+                    return 1
+                }
+            }
+        }
+        if len(out) >= 65536 || at_end {
+            if !fs::write_all(1, &out) {
+                let x = fs::write_str(2, "csv2tsv: write error\n")
+                return 1
+            }
+            out = seq_new()
+        }
+    }
+    return 0
+}

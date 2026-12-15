@@ -1,0 +1,1192 @@
+// Strata — a CSV/TSV reader and writer for Cave.
+//
+// Strata reads and writes delimiter-separated text: RFC 4180 CSV and the
+// common variations of it (tab, semicolon or pipe as the delimiter, another
+// quote byte or no quoting at all, comment lines, CRLF, LF or bare CR line
+// ends). Fields are bytes: nothing is decoded, so any encoding and any byte
+// value, NUL included, passes through unchanged.
+//
+// Reading. A `Reader` is a small cursor that holds no input. Each call to
+// `read_record` is given the current input buffer and fills a caller-owned
+// `Record`, which keeps the unescaped bytes of all fields in one reusable
+// buffer:
+//
+//     var r = strata::reader_new(strata::csv())
+//     var rec = strata::record_new()
+//     var going = true
+//     while going {
+//         match strata::read_record(&mut r, &input, true, &mut rec) {
+//             Row => { ... strata::field_count(&rec), strata::field_i64(&rec, 0) ... }
+//             NeedMore => { going = false }     // not returned when `last` is true
+//             End => { going = false }
+//             Failed(e) => { going = false }    // e.kind, e.line, e.offset
+//         }
+//     }
+//
+// Input may arrive in pieces. Pass `last = false` while more input may
+// follow. `NeedMore` then means "this buffer is used up": every byte of it
+// has been consumed (a record in progress is kept in the `Record` and in the
+// reader), so the next call must be given a buffer holding the bytes that
+// follow, and the old ones are not needed again. Pass `last = true` with the
+// final piece, or with an empty buffer once the input has ended.
+//
+// Writing. A `Writer` appends fields to a caller-owned `out: &mut bytes`,
+// quoting a field only when it has to (see `write_field` for the rule).
+//
+// Cost. Reading and writing take time linear in the bytes handled. Reading
+// a record allocates nothing once the `Record` has grown to the size of the
+// largest record seen. The limits in `Dialect` bound the memory a hostile
+// input can make a `Record` use.
+
+use std::Option
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// The format to read or write, and the reader's limits. It is a plain
+/// copyable value: start from `csv()` or `tsv()` and change fields.
+///   - `delimiter`: the byte between fields. Not CR or LF, and not the quote
+///     byte while `quoting` is on;
+///   - `quote`, `quoting`: the quote byte, and whether it is recognised at
+///     all. With `quoting` off every byte but the delimiter, CR and LF is
+///     field data (plain TSV);
+///   - `comment`, `comments`: with `comments` on, a line whose first byte is
+///     `comment` is skipped by the reader;
+///   - `trim`: the reader drops spaces and tabs around unquoted fields, and
+///     around a quoted field's quotes. The bytes inside quotes are kept;
+///   - `skip_empty_lines`: the reader skips a line with no bytes at all;
+///     with it off such a line is a record of one empty field;
+///   - `strict`: the reader reports malformed quoting as an error instead of
+///     recovering (see `read_record`);
+///   - `quote_all`: the writer quotes every field (ignored with `quoting`
+///     off);
+///   - `crlf`: the writer ends a record with CR LF instead of LF;
+///   - `max_field_bytes`, `max_fields`, `max_record_bytes`: the reader's
+///     limits on one field, on the fields of one record, and on the bytes of
+///     all fields of one record. Each is at least 1, and `max_record_bytes`
+///     is at most 1073741824.
+pub struct Dialect {
+    delimiter: u8,
+    quote: u8,
+    quoting: bool,
+    comment: u8,
+    comments: bool,
+    trim: bool,
+    skip_empty_lines: bool,
+    strict: bool,
+    quote_all: bool,
+    crlf: bool,
+    max_field_bytes: i32,
+    max_fields: i32,
+    max_record_bytes: i32,
+}
+
+/// What is wrong with the input, or with the call.
+///   - `QuoteInUnquotedField`: strict mode: a quote byte inside a field that
+///     did not start with one;
+///   - `TextAfterQuote`: strict mode: a byte other than the delimiter or a
+///     line end after a closing quote;
+///   - `UnterminatedQuote`: strict mode: the input ended inside a quoted
+///     field. The position is that of the opening quote;
+///   - `FieldTooLong`: a field has more than `max_field_bytes` bytes;
+///   - `TooManyFields`: a record has more than `max_fields` fields;
+///   - `RecordTooLong`: the fields of a record have more than
+///     `max_record_bytes` bytes together;
+///   - `BadDialect`: the reader's dialect fails `dialect_ok`;
+///   - `BufferChanged`: the buffer passed is shorter than the part of it the
+///     reader has already consumed (see `read_record` on which buffer to
+///     pass).
+pub enum ErrorKind {
+    QuoteInUnquotedField,
+    TextAfterQuote,
+    UnterminatedQuote,
+    FieldTooLong,
+    TooManyFields,
+    RecordTooLong,
+    BadDialect,
+    BufferChanged,
+}
+
+/// A read error and where it is. `line` is the 1-based line number, where a
+/// line ends at LF, CR LF or a bare CR, inside quotes too. `offset` is the
+/// 0-based byte offset from the start of the whole input (a byte-order mark
+/// counts). Both name the offending byte, except for `UnterminatedQuote`
+/// (the opening quote). For `BadDialect` and `BufferChanged` they are the
+/// reader's position.
+pub struct ReadError {
+    kind: ErrorKind,
+    line: i64,
+    offset: i64,
+}
+
+/// What `read_record` did.
+///   - `Row`: the `Record` holds the next record;
+///   - `NeedMore`: the buffer is used up and `last` was false: call again
+///     with the bytes that follow;
+///   - `End`: the input has ended and there is no further record;
+///   - `Failed(error)`: the input is malformed or over a limit. The reader
+///     stays failed: every later call returns the same error.
+pub enum ReadResult {
+    Row,
+    NeedMore,
+    End,
+    Failed(ReadError),
+}
+
+/// One record: the unescaped bytes of its fields, end to end in `data`, and
+/// where each field ends. Read it with the `field_` functions; do not change
+/// the fields of this struct directly.
+///   - `data`: field bytes. Field `i` is `data[field_start(&rec, i):field_end(&rec, i)]`.
+///     Bytes of `data` past the last field are left over from longer records;
+///   - `ends`, `quoted`: per field, its end offset in `data` and whether it
+///     was quoted. Only the first `count` entries are current;
+///   - `count`: the number of fields;
+///   - `used`: the number of bytes of `data` in use;
+///   - `line`, `offset`: where the record started in the input, as in
+///     `ReadError` (0 for a record that was not read).
+pub struct Record {
+    data: bytes,
+    ends: [i32],
+    quoted: [bool],
+    count: i32,
+    used: i32,
+    line: i64,
+    offset: i64,
+}
+
+/// The reading position and state. It holds no input and no field data, so
+/// it is small, and a copy taken between two records is a snapshot from which
+/// the same buffer can be read again. Create it with `reader_new`. Treat the
+/// fields as read-only: `dialect` is the dialect in use and `records` the
+/// number of records returned so far; the rest is the parser's state.
+pub struct Reader {
+    dialect: Dialect,
+    records: i64,
+    pos: i32,
+    base: i64,
+    line: i64,
+    state: i32,
+    after_cr: bool,
+    started: bool,
+    bom: i32,
+    protect: i32,
+    in_quoted: bool,
+    quote_line: i64,
+    quote_offset: i64,
+    failed: bool,
+    error: ReadError,
+}
+
+/// The writing state: the dialect, how many fields the current record has so
+/// far, and a scratch buffer for numbers. Create it with `writer_new`.
+pub struct Writer {
+    dialect: Dialect,
+    fields: i32,
+    bare_empty: bool,
+    ok: bool,
+    scratch: bytes,
+}
+
+// ---------------------------------------------------------------------------
+// Dialects
+// ---------------------------------------------------------------------------
+
+/// The RFC 4180 dialect, read leniently: comma, double quote, no comments, no
+/// trimming, empty lines skipped, not strict; written with quotes only where
+/// needed and LF line ends. Limits: 16777216 bytes a field, 1048576 fields
+/// and 67108864 bytes a record.
+pub fn csv() -> Dialect {
+    return Dialect {
+        delimiter: ',',
+        quote: '"',
+        quoting: true,
+        comment: '#',
+        comments: false,
+        trim: false,
+        skip_empty_lines: true,
+        strict: false,
+        quote_all: false,
+        crlf: false,
+        max_field_bytes: 16777216,
+        max_fields: 1048576,
+        max_record_bytes: 67108864,
+    }
+}
+
+/// `csv()` with a tab as the delimiter: tab-separated values in which a
+/// field holding a tab, a quote or a line break is quoted. For plain TSV,
+/// where a quote is an ordinary byte, set `quoting` to false.
+pub fn tsv() -> Dialect {
+    var d = csv()
+    d.delimiter = '\t'
+    return d
+}
+
+/// Whether a dialect can be used. False when the delimiter is CR or LF; when
+/// `quoting` is on and the quote byte is CR, LF or the delimiter; when
+/// `comments` is on and the comment byte is CR, LF, the delimiter or (with
+/// `quoting`) the quote byte; or when a limit is below 1 or
+/// `max_record_bytes` is above 1073741824.
+pub fn dialect_ok(d: &Dialect) -> bool {
+    if d.delimiter == '\n' || d.delimiter == '\r' {
+        return false
+    }
+    if d.quoting {
+        if d.quote == '\n' || d.quote == '\r' || d.quote == d.delimiter {
+            return false
+        }
+    }
+    if d.comments {
+        if d.comment == '\n' || d.comment == '\r' || d.comment == d.delimiter {
+            return false
+        }
+        if d.quoting && d.comment == d.quote {
+            return false
+        }
+    }
+    if d.max_field_bytes < 1 || d.max_fields < 1 || d.max_record_bytes < 1 {
+        return false
+    }
+    return d.max_record_bytes <= 1073741824
+}
+
+// ---------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------
+
+/// An empty record with no fields. It allocates nothing until used.
+pub fn record_new() -> Record {
+    return Record { data: seq_new(), ends: seq_new(), quoted: seq_new(), count: 0, used: 0, line: 0, offset: 0 }
+}
+
+/// Remove every field, keeping the record's storage for reuse. Constant time.
+pub fn record_clear(rec: &mut Record) {
+    rec.count = 0
+    rec.used = 0
+    rec.line = 0
+    rec.offset = 0
+}
+
+/// Append a field holding a copy of `field`, for building a record to pass to
+/// `write_record` or to the `column` functions. Linear in the field. The
+/// caller keeps the total under 1073741824 bytes.
+pub fn record_push(rec: &mut Record, field: &[u8]) {
+    var used = rec.used
+    var cap = len(rec.data)
+    for b in field {
+        if used < cap {
+            rec.data[used] = b
+        } else {
+            push(rec.data, b)
+            cap = cap + 1
+        }
+        used = used + 1
+    }
+    rec.used = used
+    close_field(rec, used, false)
+}
+
+/// `record_push` for text, such as a string literal.
+pub fn record_push_str(rec: &mut Record, field: &str) {
+    record_push(rec, &std::bytes_from_str(field))
+}
+
+/// The number of fields.
+pub fn field_count(rec: &Record) -> i32 {
+    return rec.count
+}
+
+/// The offset in `rec.data` where field `i` starts, or 0 when `i` is not a
+/// field index.
+pub fn field_start(rec: &Record, i: i32) -> i32 {
+    if i <= 0 || i >= rec.count {
+        return 0
+    }
+    return rec.ends[i - 1]
+}
+
+/// The offset in `rec.data` just past field `i`, or 0 when `i` is not a
+/// field index. So `rec.data[field_start(&rec, i):field_end(&rec, i)]` is the
+/// field, without a copy, and is empty for a bad index.
+pub fn field_end(rec: &Record, i: i32) -> i32 {
+    if i < 0 || i >= rec.count {
+        return 0
+    }
+    return rec.ends[i]
+}
+
+/// The length of field `i` in bytes, or -1 when `i` is not a field index.
+pub fn field_len(rec: &Record, i: i32) -> i32 {
+    if i < 0 || i >= rec.count {
+        return -1
+    }
+    return rec.ends[i] - field_start(rec, i)
+}
+
+/// Whether field `i` was written in quotes in the input, which tells `""`
+/// from an empty field. False when `i` is not a field index, and for fields
+/// added with `record_push`.
+pub fn field_quoted(rec: &Record, i: i32) -> bool {
+    if i < 0 || i >= rec.count {
+        return false
+    }
+    return rec.quoted[i]
+}
+
+/// Append the bytes of field `i` to `out`. Returns false, appending nothing,
+/// when `i` is not a field index.
+pub fn field_append(rec: &Record, i: i32, out: &mut bytes) -> bool {
+    if i < 0 || i >= rec.count {
+        return false
+    }
+    std::append_byte_slice(out, rec.data[field_start(rec, i):rec.ends[i]])
+    return true
+}
+
+/// A new buffer holding a copy of field `i`; empty when `i` is not a field
+/// index.
+pub fn field_bytes(rec: &Record, i: i32) -> bytes {
+    var out: bytes = seq_new()
+    field_append(rec, i, &mut out)
+    return out
+}
+
+/// Whether field `i` holds exactly the bytes `value`. False when `i` is not a
+/// field index.
+pub fn field_eq(rec: &Record, i: i32, value: &[u8]) -> bool {
+    if i < 0 || i >= rec.count {
+        return false
+    }
+    return std::bytes_eq(rec.data[field_start(rec, i):rec.ends[i]], value)
+}
+
+/// Whether field `i` holds exactly the UTF-8 bytes of `value`. False when `i`
+/// is not a field index.
+pub fn field_eq_str(rec: &Record, i: i32, value: &str) -> bool {
+    if i < 0 || i >= rec.count {
+        return false
+    }
+    return std::bytes_eq_str(rec.data[field_start(rec, i):rec.ends[i]], value)
+}
+
+/// Field `i` as a signed decimal integer: an optional `-` and digits, nothing
+/// else (no `+`, spaces or separators). `None` for other text, an empty
+/// field, a value outside the `i64` range, or a bad index.
+pub fn field_i64(rec: &Record, i: i32) -> Option<i64> {
+    if i < 0 || i >= rec.count {
+        return Option::None
+    }
+    return std::parse_i64_decimal(rec.data[field_start(rec, i):rec.ends[i]])
+}
+
+/// Field `i` as a decimal number, as `std::parse_f64` reads it:
+/// `[+-]digits[.digits][e[+-]digits]`, nothing else (no spaces, `inf` or
+/// `nan`). `None` for other text, an empty field, a value too large to be
+/// finite, or a bad index.
+pub fn field_f64(rec: &Record, i: i32) -> Option<f64> {
+    if i < 0 || i >= rec.count {
+        return Option::None
+    }
+    return std::parse_f64(rec.data[field_start(rec, i):rec.ends[i]])
+}
+
+// Record the end of the field being built and count it.
+fn close_field(rec: &mut Record, end: i32, quoted: bool) {
+    let i = rec.count
+    if i < len(rec.ends) {
+        rec.ends[i] = end
+        rec.quoted[i] = quoted
+    } else {
+        push(rec.ends, end)
+        push(rec.quoted, quoted)
+    }
+    rec.count = i + 1
+}
+
+// ---------------------------------------------------------------------------
+// Headers
+// ---------------------------------------------------------------------------
+
+/// The index of the first field of `header` that is exactly `name`, or -1.
+/// A header is an ordinary `Record`: read the first record into one and keep
+/// it. Linear in the header.
+pub fn column(header: &Record, name: &str) -> i32 {
+    return column_bytes(header, &std::bytes_from_str(name), false)
+}
+
+/// `column`, treating ASCII letters `A`-`Z` and `a`-`z` as equal. Other
+/// bytes, non-ASCII letters included, must match exactly.
+pub fn column_ignore_case(header: &Record, name: &str) -> i32 {
+    return column_bytes(header, &std::bytes_from_str(name), true)
+}
+
+/// `column` for a name held as bytes, exact or (`ignore_case`) with ASCII
+/// letters of either case equal.
+pub fn column_bytes(header: &Record, name: &[u8], ignore_case: bool) -> i32 {
+    let want = len(name)
+    var start = 0
+    for i in 0..header.count {
+        let end = header.ends[i]
+        if end - start == want {
+            if ignore_case {
+                if std::bytes_eq_ignore_ascii_case(header.data[start:end], name) {
+                    return i
+                }
+            } else if std::bytes_eq(header.data[start:end], name) {
+                return i
+            }
+        }
+        start = end
+    }
+    return -1
+}
+
+/// The index of the first field of `header` whose name repeats an earlier
+/// field's, or -1 when all names differ. With `ignore_case`, ASCII letters of
+/// either case are equal. Uses a hash map: linear time on ordinary input.
+pub fn duplicate_column(header: &Record, ignore_case: bool) -> i32 {
+    var names = std::clone_bytes(header.data[0:header.used])
+    if ignore_case {
+        std::bytes_lower_ascii(&mut names)
+    }
+    var seen = std::byte_map_new()
+    var start = 0
+    for i in 0..header.count {
+        let end = header.ends[i]
+        if std::byte_map_contains(&seen, names[start:end]) {
+            return i
+        }
+        std::byte_map_put(&mut seen, names[start:end], 1)
+        start = end
+    }
+    return -1
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+/// A reader at the start of an input, at line 1 and offset 0. If the dialect
+/// fails `dialect_ok`, every `read_record` returns `Failed` with `BadDialect`.
+pub fn reader_new(dialect: Dialect) -> Reader {
+    let none = ReadError { kind: ErrorKind::BadDialect, line: 1, offset: 0 }
+    return Reader {
+        dialect: dialect,
+        records: 0,
+        pos: 0,
+        base: 0,
+        line: 1,
+        state: 0,
+        after_cr: false,
+        started: false,
+        bom: 0,
+        protect: 0,
+        in_quoted: false,
+        quote_line: 0,
+        quote_offset: 0,
+        failed: !dialect_ok(&dialect),
+        error: none,
+    }
+}
+
+/// The 1-based number of the line the reader is on: the line of the next
+/// unread byte.
+pub fn reader_line(r: &Reader) -> i64 {
+    return r.line
+}
+
+/// The number of input bytes consumed so far, over all buffers.
+pub fn reader_offset(r: &Reader) -> i64 {
+    return r.base + r.pos as i64
+}
+
+/// Read the next record from `input` into `rec`, replacing its contents.
+///
+/// Which buffer to pass: the reader remembers how far into `input` it has
+/// read. Pass the same buffer again after `Row`. After `NeedMore` the whole
+/// buffer has been consumed, so pass a buffer that holds the bytes following
+/// it (the same variable refilled, typically), never the old bytes again.
+/// `last` says that no input follows `input`. With `last` true the result is
+/// never `NeedMore`. Pass the same `rec` until the result is not `NeedMore`:
+/// it holds the part of the record read so far.
+///
+/// Format: fields are separated by the delimiter; a record ends at LF, CR LF
+/// or a bare CR, or at the end of the input (a final line end adds no
+/// record). A field that starts with the quote byte runs to the closing
+/// quote and may hold delimiters and line ends; two quote bytes inside it
+/// are one quote byte. A UTF-8 byte-order mark at the very start is skipped.
+/// A comment line (with `comments`) is recognised by its first byte only and
+/// runs to the line end. See `Dialect` for `trim` and `skip_empty_lines`.
+///
+/// Malformed quoting. With `strict`, each case is `Failed`. Otherwise:
+///   - a quote byte inside an unquoted field is kept as data: `a"b` is `a"b`;
+///   - bytes after a closing quote are kept as data up to the next delimiter
+///     or line end, quote bytes among them too: `"ab"cd` is `abcd` and
+///     `"a"b"c"` is `ab"c"`;
+///   - a quoted field still open at the end of the input ends there.
+///
+/// Limits are checked in both modes. After `Failed` the contents of `rec`
+/// are unspecified. Time is linear in the bytes consumed; no allocation once
+/// `rec` has grown to the size of the record.
+pub fn read_record(r: &mut Reader, input: &[u8], last: bool, rec: &mut Record) -> ReadResult {
+    if r.failed {
+        return ReadResult::Failed(r.error)
+    }
+    let n = len(input)
+    if r.pos < 0 || r.pos > n {
+        let at_line = r.line
+        let at = r.base + r.pos as i64
+        return fail(r, ErrorKind::BufferChanged, at_line, at)
+    }
+    if !r.started {
+        // Match a byte-order mark one byte at a time, so that it may be split
+        // across buffers.
+        var pos = r.pos
+        var seen = r.bom
+        while seen < 3 && pos < n && input[pos] == bom_byte(seen) {
+            pos = pos + 1
+            seen = seen + 1
+        }
+        r.pos = pos
+        r.bom = seen
+        if seen < 3 && pos >= n && !last {
+            r.pos = 0
+            r.base = r.base + n as i64
+            return ReadResult::NeedMore
+        }
+        r.started = true
+        if seen > 0 && seen < 3 {
+            // Not a mark after all: the bytes matched so far are data. Feed
+            // them to the parser from a buffer of their own.
+            var head: bytes = seq_new()
+            push(head, bom_byte(0))
+            if seen == 2 {
+                push(head, bom_byte(1))
+            }
+            let real_base = r.base
+            r.base = real_base + (pos - seen) as i64
+            r.pos = 0
+            let replay = parse(r, &head, false, rec)
+            match replay {
+                Failed(e) => { return replay }
+                _ => { }
+            }
+            r.base = real_base
+            r.pos = pos
+        }
+    }
+    return parse(r, input, last, rec)
+}
+
+// The three bytes of the UTF-8 byte-order mark.
+fn bom_byte(i: i32) -> u8 {
+    if i == 0 {
+        return 239
+    }
+    if i == 1 {
+        return 187
+    }
+    return 191
+}
+
+// Put the reader in the failed state and return the error.
+fn fail(r: &mut Reader, kind: ErrorKind, line: i64, offset: i64) -> ReadResult {
+    r.failed = true
+    r.error = ReadError { kind: kind, line: line, offset: offset }
+    return ReadResult::Failed(r.error)
+}
+
+// The error kind for a code used inside `parse`.
+fn kind_of(code: i32) -> ErrorKind {
+    if code == 1 {
+        return ErrorKind::QuoteInUnquotedField
+    }
+    if code == 2 {
+        return ErrorKind::TextAfterQuote
+    }
+    if code == 3 {
+        return ErrorKind::UnterminatedQuote
+    }
+    if code == 4 {
+        return ErrorKind::FieldTooLong
+    }
+    if code == 5 {
+        return ErrorKind::TooManyFields
+    }
+    return ErrorKind::RecordTooLong
+}
+
+// The state machine. It consumes `input` from `r.pos` until a record is
+// complete, the input runs out, or an error. Nothing is looked ahead, so the
+// input may stop between any two bytes: the state is in `r` and the partial
+// record in `rec`.
+//
+// States (`r.state`):
+//   0 record   at the start of a line, nothing of a record read yet
+//   1 field    at the start of a field (after a delimiter or leading blanks)
+//   2 unquoted inside an unquoted field, or in the text after a closing quote
+//   3 quoted   inside a quoted field
+//   4 quote    just after a quote byte inside a quoted field: an escaped
+//              quote if another follows, else that was the closing quote
+//   5 closed   strict and trim: skipping blanks after a closing quote
+//   6 comment  inside a comment line
+fn parse(r: &mut Reader, input: &[u8], last: bool, rec: &mut Record) -> ReadResult {
+    let n = len(input)
+    let d = r.dialect
+    let delim = d.delimiter
+    let quote = d.quote
+    let quoting = d.quoting
+    let strict = d.strict
+    let max_field = d.max_field_bytes
+    let max_record = d.max_record_bytes
+    // Which blanks `trim` removes: a blank that is the delimiter or the quote
+    // byte keeps that meaning.
+    let trim_space = d.trim && delim != ' ' && !(quoting && quote == ' ')
+    let trim_tab = d.trim && delim != '\t' && !(quoting && quote == '\t')
+    let stop_at_quote = quoting && strict
+    let base = r.base
+
+    var pos = r.pos
+    var state = r.state
+    var line = r.line
+    var after_cr = r.after_cr
+    var protect = r.protect
+    var in_quoted = r.in_quoted
+    var quote_line = r.quote_line
+    var quote_offset = r.quote_offset
+    var used = rec.used
+    var cap = len(rec.data)
+    var fstart = 0
+    if rec.count > 0 {
+        fstart = rec.ends[rec.count - 1]
+    }
+
+    var done = false
+    var code = 0
+    while pos < n {
+        var b = input[pos]
+        if state == 0 {
+            if b == '\n' && after_cr {
+                // The LF of a CR LF whose CR ended the line before.
+                after_cr = false
+                pos = pos + 1
+                continue
+            }
+            if b == '\n' || b == '\r' {
+                after_cr = b == '\r'
+                pos = pos + 1
+                line = line + 1
+                if d.skip_empty_lines {
+                    continue
+                }
+                rec.count = 0
+                used = 0
+                rec.line = line - 1
+                rec.offset = base + (pos - 1) as i64
+                close_field(rec, 0, false)
+                done = true
+                break
+            }
+            after_cr = false
+            if d.comments && b == d.comment {
+                state = 6
+                pos = pos + 1
+                continue
+            }
+            rec.count = 0
+            used = 0
+            fstart = 0
+            rec.line = line
+            rec.offset = base + pos as i64
+            state = 1
+        }
+        if state == 6 {
+            while pos < n {
+                b = input[pos]
+                if b == '\n' || b == '\r' {
+                    break
+                }
+                pos = pos + 1
+            }
+            if pos < n {
+                after_cr = b == '\r'
+                pos = pos + 1
+                line = line + 1
+                state = 0
+            }
+            continue
+        }
+        if state == 1 {
+            if (b == ' ' && trim_space) || (b == '\t' && trim_tab) {
+                pos = pos + 1
+                continue
+            }
+            protect = used
+            if quoting && b == quote {
+                in_quoted = true
+                quote_line = line
+                quote_offset = base + pos as i64
+                state = 3
+                pos = pos + 1
+                continue
+            }
+            in_quoted = false
+            state = 2
+        }
+        if state == 4 {
+            if b == quote {
+                if used - fstart >= max_field {
+                    code = 4
+                    break
+                }
+                if used >= max_record {
+                    code = 6
+                    break
+                }
+                if used < cap {
+                    rec.data[used] = b
+                } else {
+                    push(rec.data, b)
+                    cap = cap + 1
+                }
+                used = used + 1
+                pos = pos + 1
+                state = 3
+                continue
+            }
+            if strict && b != delim && b != '\n' && b != '\r' {
+                if (b == ' ' && trim_space) || (b == '\t' && trim_tab) {
+                    state = 5
+                    pos = pos + 1
+                    continue
+                }
+                code = 2
+                break
+            }
+            // The field is closed, or (not strict) goes on as plain text.
+            // Either way trimming must not reach into the quoted part.
+            protect = used
+            state = 2
+        }
+        if state == 5 {
+            if b == ' ' || b == '\t' {
+                pos = pos + 1
+                continue
+            }
+            if b != delim && b != '\n' && b != '\r' {
+                code = 2
+                break
+            }
+            protect = used
+            state = 2
+        }
+        if state == 2 {
+            var room = max_field - (used - fstart)
+            if max_record - used < room {
+                room = max_record - used
+            }
+            var stop = n
+            if room < n - pos {
+                stop = pos + room
+            }
+            while pos < stop {
+                b = input[pos]
+                if b == delim || b == '\n' || b == '\r' {
+                    break
+                }
+                if stop_at_quote && b == quote {
+                    break
+                }
+                if used < cap {
+                    rec.data[used] = b
+                } else {
+                    push(rec.data, b)
+                    cap = cap + 1
+                }
+                used = used + 1
+                pos = pos + 1
+            }
+            if pos >= n {
+                break
+            }
+            b = input[pos]
+            if b == delim || b == '\n' || b == '\r' {
+                while used > protect {
+                    let t = rec.data[used - 1]
+                    if !((t == ' ' && trim_space) || (t == '\t' && trim_tab)) {
+                        break
+                    }
+                    used = used - 1
+                }
+                close_field(rec, used, in_quoted)
+                if b == delim {
+                    if rec.count >= d.max_fields {
+                        code = 5
+                        break
+                    }
+                    fstart = used
+                    pos = pos + 1
+                    state = 1
+                    continue
+                }
+                after_cr = b == '\r'
+                pos = pos + 1
+                line = line + 1
+                state = 0
+                done = true
+                break
+            }
+            if stop_at_quote && b == quote {
+                code = 1
+                break
+            }
+            // An ordinary byte that the loop above had no room for.
+            if used - fstart >= max_field {
+                code = 4
+            } else {
+                code = 6
+            }
+            break
+        }
+        if state == 3 {
+            var room = max_field - (used - fstart)
+            if max_record - used < room {
+                room = max_record - used
+            }
+            var stop = n
+            if room < n - pos {
+                stop = pos + room
+            }
+            let from = pos
+            while pos < stop {
+                b = input[pos]
+                if b == quote || b == '\n' || b == '\r' {
+                    break
+                }
+                if used < cap {
+                    rec.data[used] = b
+                } else {
+                    push(rec.data, b)
+                    cap = cap + 1
+                }
+                used = used + 1
+                pos = pos + 1
+            }
+            if pos > from {
+                after_cr = false
+            }
+            if pos >= n {
+                break
+            }
+            b = input[pos]
+            if b == quote {
+                after_cr = false
+                state = 4
+                pos = pos + 1
+                continue
+            }
+            // A line end inside the quotes (data), or a byte over a limit.
+            if used - fstart >= max_field {
+                code = 4
+                break
+            }
+            if used >= max_record {
+                code = 6
+                break
+            }
+            if used < cap {
+                rec.data[used] = b
+            } else {
+                push(rec.data, b)
+                cap = cap + 1
+            }
+            used = used + 1
+            pos = pos + 1
+            if b == '\r' {
+                line = line + 1
+                after_cr = true
+            } else {
+                if !after_cr {
+                    line = line + 1
+                }
+                after_cr = false
+            }
+        }
+    }
+
+    var ended = false
+    if code == 0 && !done && last {
+        // The end of the input.
+        if state == 0 || state == 6 {
+            ended = true
+        } else if state == 3 && strict {
+            code = 3
+        } else {
+            if state == 2 {
+                while used > protect {
+                    let t = rec.data[used - 1]
+                    if !((t == ' ' && trim_space) || (t == '\t' && trim_tab)) {
+                        break
+                    }
+                    used = used - 1
+                }
+            }
+            if state == 1 {
+                in_quoted = false
+            }
+            close_field(rec, used, in_quoted)
+            done = true
+        }
+        state = 0
+    }
+
+    rec.used = used
+    r.pos = pos
+    r.state = state
+    r.line = line
+    r.after_cr = after_cr
+    r.protect = protect
+    r.in_quoted = in_quoted
+    r.quote_line = quote_line
+    r.quote_offset = quote_offset
+    if code != 0 {
+        if code == 3 {
+            return fail(r, kind_of(code), quote_line, quote_offset)
+        }
+        return fail(r, kind_of(code), line, base + pos as i64)
+    }
+    if done {
+        r.records = r.records + 1
+        return ReadResult::Row
+    }
+    if ended {
+        return ReadResult::End
+    }
+    r.pos = 0
+    r.base = base + n as i64
+    return ReadResult::NeedMore
+}
+
+/// Append a one-line description of a read error to `out`, such as
+/// `line 3, byte 41: text after a closing quote`. No line end is appended.
+pub fn append_error(out: &mut bytes, e: ReadError) {
+    std::append_str(out, "line ")
+    std::append_i64_decimal(out, e.line)
+    std::append_str(out, ", byte ")
+    std::append_i64_decimal(out, e.offset)
+    std::append_str(out, ": ")
+    match e.kind {
+        QuoteInUnquotedField => { std::append_str(out, "quote inside an unquoted field") }
+        TextAfterQuote => { std::append_str(out, "text after a closing quote") }
+        UnterminatedQuote => { std::append_str(out, "quoted field is never closed") }
+        FieldTooLong => { std::append_str(out, "field is longer than max_field_bytes") }
+        TooManyFields => { std::append_str(out, "record has more than max_fields fields") }
+        RecordTooLong => { std::append_str(out, "record is longer than max_record_bytes") }
+        BadDialect => { std::append_str(out, "the dialect is not usable") }
+        BufferChanged => { std::append_str(out, "the buffer is shorter than what was already read from it") }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------
+
+/// A writer at the start of a record. If the dialect fails `dialect_ok`,
+/// every write returns false and appends nothing.
+pub fn writer_new(dialect: Dialect) -> Writer {
+    return Writer { dialect: dialect, fields: 0, bare_empty: false, ok: dialect_ok(&dialect), scratch: seq_new() }
+}
+
+/// Append one field to the current record in `out`, with a delimiter before
+/// it unless it is the record's first field.
+///
+/// The field is written in quotes, with each quote byte in it doubled, when
+/// `quote_all` is set or when it
+///   - contains the delimiter, the quote byte, CR or LF;
+///   - begins or ends with a space or a tab;
+///   - is the first field of its record and begins with the comment byte
+///     (with `comments` on) or with the bytes of a UTF-8 byte-order mark.
+/// Otherwise its bytes are written as they are. An empty field is written as
+/// nothing, except that a record of one empty field is written as two quote
+/// bytes (by `end_record`), so that it is not an empty line.
+///
+/// With `quoting` off nothing can be quoted. The field is refused (false,
+/// nothing appended) when it contains the delimiter, CR or LF; when `trim`
+/// is on and it begins or ends with a space or a tab; or when it is a first
+/// field beginning with the comment byte (with `comments` on) or with a
+/// byte-order mark. A record of one empty field is then an empty line.
+///
+/// Returns true when the field was written. Linear in the field.
+pub fn write_field(w: &mut Writer, out: &mut bytes, field: &[u8]) -> bool {
+    if !w.ok {
+        return false
+    }
+    let kind = emit(out, &w.dialect, field, w.fields == 0)
+    if kind == 0 {
+        return false
+    }
+    w.bare_empty = w.fields == 0 && kind == 1 && len(field) == 0
+    w.fields = w.fields + 1
+    return true
+}
+
+/// `write_field` for text, such as a string literal.
+pub fn write_str(w: &mut Writer, out: &mut bytes, field: &str) -> bool {
+    return write_field(w, out, &std::bytes_from_str(field))
+}
+
+/// Write `value` as a field in decimal, as `std::append_i64_decimal` formats
+/// it. It follows the rule of `write_field`, so it is quoted only with
+/// `quote_all` or an unusual dialect (a digit as the delimiter, say), and
+/// returns false only where `write_field` would.
+pub fn write_i64(w: &mut Writer, out: &mut bytes, value: i64) -> bool {
+    if !w.ok {
+        return false
+    }
+    clear(&mut w.scratch)
+    std::append_i64_decimal(&mut w.scratch, value)
+    return write_scratch(w, out)
+}
+
+/// Write `value` as a field, as `std::append_f64` formats it: the shortest
+/// digits that read back to the same value (`0.1`, `2.0`, `1e+21`), which
+/// `field_f64` reads back exactly. NaN and the infinities are written as
+/// `nan`, `inf` and `-inf`, which `field_f64` does not read. Returns false
+/// only where `write_field` would.
+pub fn write_f64(w: &mut Writer, out: &mut bytes, value: f64) -> bool {
+    if !w.ok {
+        return false
+    }
+    clear(&mut w.scratch)
+    std::append_f64(&mut w.scratch, value)
+    return write_scratch(w, out)
+}
+
+/// End the current record: append LF, or CR LF with `crlf`. A record with no
+/// field at all is an empty line. Returns false, appending nothing, only when
+/// the writer's dialect is not usable.
+pub fn end_record(w: &mut Writer, out: &mut bytes) -> bool {
+    if !w.ok {
+        return false
+    }
+    if w.fields == 1 && w.bare_empty && w.dialect.quoting {
+        push(out, w.dialect.quote)
+        push(out, w.dialect.quote)
+    }
+    if w.dialect.crlf {
+        push(out, '\r')
+    }
+    push(out, '\n')
+    w.fields = 0
+    w.bare_empty = false
+    return true
+}
+
+/// Write every field of `rec` with `write_field`, then `end_record`. Returns
+/// false, appending nothing, if any field would be refused (possible only
+/// with `quoting` off) or the dialect is not usable. Linear in the record.
+pub fn write_record(w: &mut Writer, out: &mut bytes, rec: &Record) -> bool {
+    if !w.ok {
+        return false
+    }
+    if !w.dialect.quoting {
+        var start = 0
+        for i in 0..rec.count {
+            let end = rec.ends[i]
+            if !bare_ok(&w.dialect, rec.data[start:end], w.fields == 0 && i == 0) {
+                return false
+            }
+            start = end
+        }
+    }
+    var start = 0
+    for i in 0..rec.count {
+        let end = rec.ends[i]
+        write_field(w, out, rec.data[start:end])
+        start = end
+    }
+    return end_record(w, out)
+}
+
+// Empty a buffer, keeping it for reuse.
+fn clear(b: &mut bytes) {
+    while len(b) > 0 {
+        let x = pop(b)
+    }
+}
+
+// Write the number text in `w.scratch` as a field.
+fn write_scratch(w: &mut Writer, out: &mut bytes) -> bool {
+    let kind = emit(out, &w.dialect, &w.scratch, w.fields == 0)
+    if kind == 0 {
+        return false
+    }
+    w.bare_empty = false
+    w.fields = w.fields + 1
+    return true
+}
+
+// Whether `field` reads back as itself when written without quotes.
+fn bare_ok(d: &Dialect, field: &[u8], first: bool) -> bool {
+    let n = len(field)
+    if n == 0 {
+        return true
+    }
+    let quoting = d.quoting
+    let head = field[0]
+    let tail = field[n - 1]
+    if quoting || d.trim {
+        if head == ' ' || head == '\t' || tail == ' ' || tail == '\t' {
+            return false
+        }
+    }
+    if first {
+        if d.comments && head == d.comment {
+            return false
+        }
+        if n >= 3 && head == bom_byte(0) && field[1] == bom_byte(1) && field[2] == bom_byte(2) {
+            return false
+        }
+    }
+    let delim = d.delimiter
+    let quote = d.quote
+    for b in field {
+        if b == delim || b == '\n' || b == '\r' {
+            return false
+        }
+        if quoting && b == quote {
+            return false
+        }
+    }
+    return true
+}
+
+// Append a field, with its delimiter unless `first`. Returns 1 when it was
+// written bare, 2 when quoted, and 0 when it cannot be written (nothing is
+// appended).
+fn emit(out: &mut bytes, d: &Dialect, field: &[u8], first: bool) -> i32 {
+    let bare = bare_ok(d, field, first)
+    if !bare && !d.quoting {
+        return 0
+    }
+    if !first {
+        push(out, d.delimiter)
+    }
+    if bare && !(d.quote_all && d.quoting) {
+        for b in field {
+            push(out, b)
+        }
+        return 1
+    }
+    let quote = d.quote
+    push(out, quote)
+    for b in field {
+        if b == quote {
+            push(out, quote)
+        }
+        push(out, b)
+    }
+    push(out, quote)
+    return 2
+}

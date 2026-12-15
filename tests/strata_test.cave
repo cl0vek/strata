@@ -1,0 +1,2250 @@
+// Tests for Strata. Run from the package directory:
+//
+//     cave test tests/strata_test.cave --dep strata=src
+//
+// Most reading tests go through `check`, which parses the input twice, whole
+// and one byte per buffer, and compares both with a text rendering of the
+// expected records: each field in `[...]`, each record ended by `/`, and an
+// error as `!name@line:offset`.
+
+use std::Option
+use strata::Dialect
+use strata::ErrorKind
+use strata::ReadError
+use strata::ReadResult
+use strata::Reader
+use strata::Record
+use strata::Writer
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn kind_name(k: ErrorKind) -> str {
+    match k {
+        QuoteInUnquotedField => { return "quote" }
+        TextAfterQuote => { return "after" }
+        UnterminatedQuote => { return "open" }
+        FieldTooLong => { return "field" }
+        TooManyFields => { return "fields" }
+        RecordTooLong => { return "record" }
+        BadDialect => { return "dialect" }
+        BufferChanged => { return "buffer" }
+    }
+}
+
+fn dump_record(out: &mut bytes, rec: &Record) {
+    for i in 0..strata::field_count(rec) {
+        push(out, '[')
+        strata::field_append(rec, i, out)
+        push(out, ']')
+    }
+    push(out, '/')
+}
+
+fn dump_error(out: &mut bytes, e: ReadError) {
+    push(out, '!')
+    std::append_str(out, &kind_name(e.kind))
+    push(out, '@')
+    std::append_i64_decimal(out, e.line)
+    push(out, ':')
+    std::append_i64_decimal(out, e.offset)
+}
+
+// Read every record of one buffer, rendering into `out`. Returns true when
+// the reader wants the next buffer, false when reading is over.
+fn feed(r: &mut Reader, rec: &mut Record, piece: &[u8], last: bool, out: &mut bytes) -> bool {
+    var guard = 0
+    while guard <= len(piece) + 2 {
+        guard = guard + 1
+        match strata::read_record(r, piece, last, rec) {
+            Row => { dump_record(out, rec) }
+            NeedMore => {
+                if last {
+                    std::append_str(out, "!needmore-on-last")
+                    return false
+                }
+                return true
+            }
+            End => {
+                if !last {
+                    std::append_str(out, "!end-before-last")
+                }
+                return false
+            }
+            Failed(e) => {
+                dump_error(out, e)
+                return false
+            }
+        }
+    }
+    std::append_str(out, "!no-progress")
+    return false
+}
+
+fn dump_whole(d: Dialect, data: &[u8]) -> bytes {
+    var out: bytes = seq_new()
+    var r = strata::reader_new(d)
+    var rec = strata::record_new()
+    feed(&mut r, &mut rec, data, true, &mut out)
+    return out
+}
+
+// Parse in buffers of `size` bytes, then signal the end with an empty buffer.
+fn dump_chunks(d: Dialect, data: &[u8], size: i32) -> bytes {
+    var out: bytes = seq_new()
+    var r = strata::reader_new(d)
+    var rec = strata::record_new()
+    let n = len(data)
+    var at = 0
+    var going = true
+    while going && at < n {
+        var end = at + size
+        if end > n {
+            end = n
+        }
+        going = feed(&mut r, &mut rec, data[at:end], false, &mut out)
+        at = end
+    }
+    if going {
+        feed(&mut r, &mut rec, data[n:n], true, &mut out)
+    }
+    return out
+}
+
+// Parse as two buffers, split at `at`; the second is passed as the last.
+fn dump_split(d: Dialect, data: &[u8], at: i32) -> bytes {
+    var out: bytes = seq_new()
+    var r = strata::reader_new(d)
+    var rec = strata::record_new()
+    if feed(&mut r, &mut rec, data[0:at], false, &mut out) {
+        feed(&mut r, &mut rec, data[at:], true, &mut out)
+    }
+    return out
+}
+
+fn show(label: &str, b: &bytes) {
+    print(label)
+    print(b)
+}
+
+fn check_bytes(d: Dialect, data: &[u8], want: &str) -> bool {
+    let whole = dump_whole(d, data)
+    if !std::bytes_eq_str(&whole, want) {
+        show("whole parse gave:", &whole)
+        print("expected:")
+        print(want)
+        return false
+    }
+    let single = dump_chunks(d, data, 1)
+    if !std::bytes_eq_str(&single, want) {
+        show("one byte per buffer gave:", &single)
+        print("expected:")
+        print(want)
+        return false
+    }
+    return true
+}
+
+fn check(d: Dialect, input: &str, want: &str) -> bool {
+    return check_bytes(d, &std::bytes_from_str(input), want)
+}
+
+// Every way of cutting `data` in two, and several buffer sizes, must give
+// what the whole parse gives.
+fn same_however_split(d: Dialect, data: &[u8]) -> bool {
+    let whole = dump_whole(d, data)
+    for at in 0..len(data) + 1 {
+        let got = dump_split(d, data, at)
+        if !std::bytes_eq(&got, &whole) {
+            print(at)
+            show("split parse gave:", &got)
+            show("whole parse gave:", &whole)
+            return false
+        }
+    }
+    for size in 1..9 {
+        let got = dump_chunks(d, data, size)
+        if !std::bytes_eq(&got, &whole) {
+            print(size)
+            show("chunked parse gave:", &got)
+            show("whole parse gave:", &whole)
+            return false
+        }
+    }
+    return true
+}
+
+fn strict() -> Dialect {
+    var d = strata::csv()
+    d.strict = true
+    return d
+}
+
+fn is_i64(o: Option<i64>, want: i64) -> bool {
+    match o {
+        Some(v) => { return v == want }
+        None => { return false }
+    }
+}
+
+fn no_i64(o: Option<i64>) -> bool {
+    match o {
+        Some(v) => { return false }
+        None => { return true }
+    }
+}
+
+fn is_f64(o: Option<f64>, want: f64) -> bool {
+    match o {
+        Some(v) => { return v == want }
+        None => { return false }
+    }
+}
+
+fn no_f64(o: Option<f64>) -> bool {
+    match o {
+        Some(v) => { return false }
+        None => { return true }
+    }
+}
+
+// Read the first record of `input` with the default dialect.
+fn first_record(input: &str) -> Record {
+    var r = strata::reader_new(strata::csv())
+    var rec = strata::record_new()
+    let res = strata::read_record(&mut r, &std::bytes_from_str(input), true, &mut rec)
+    return rec
+}
+
+fn is_text(out: &bytes, want: &str) -> bool {
+    if std::bytes_eq_str(out, want) {
+        return true
+    }
+    show("got:", out)
+    print("expected:")
+    print(want)
+    return false
+}
+
+// A small deterministic generator.
+fn next(seed: &mut i64) -> i32 {
+    *seed = *seed * 6364136223846793005 + 1442695040888963407
+    return ((*seed >> 33) & 1073741823) as i32
+}
+
+// Bytes that matter to some dialect, and a few that matter to none.
+fn nasty_alphabet() -> bytes {
+    var a: bytes = seq_new()
+    std::append_str(&mut a, ",\"\n\r \t#;'|ab1-.")
+    push(a, 0)
+    push(a, 239)
+    push(a, 187)
+    push(a, 191)
+    push(a, 255)
+    return a
+}
+
+fn random_bytes(seed: &mut i64, alphabet: &[u8], max_len: i32) -> bytes {
+    var out: bytes = seq_new()
+    let n = next(seed) % (max_len + 1)
+    for i in 0..n {
+        push(out, alphabet[next(seed) % len(alphabet)])
+    }
+    return out
+}
+
+fn random_records(seed: i64, count: i32, alphabet: &[u8], max_fields: i32, max_len: i32) -> [Record] {
+    var s = seed
+    var recs: [Record] = seq_new()
+    for k in 0..count {
+        var rec = strata::record_new()
+        let fields = 1 + next(&mut s) % max_fields
+        for f in 0..fields {
+            let field = random_bytes(&mut s, alphabet, max_len)
+            strata::record_push(&mut rec, &field)
+        }
+        push(recs, rec)
+    }
+    return recs
+}
+
+fn same_record(a: &Record, b: &Record) -> bool {
+    if strata::field_count(a) != strata::field_count(b) {
+        return false
+    }
+    for i in 0..strata::field_count(a) {
+        let s = strata::field_start(b, i)
+        let e = strata::field_end(b, i)
+        if !strata::field_eq(a, i, b.data[s:e]) {
+            return false
+        }
+    }
+    return true
+}
+
+// Write `recs` with `wd`, read the text back with `rd` in buffers of `size`
+// bytes (whole when `size` is 0), and require the same records.
+fn round_trip(wd: Dialect, rd: Dialect, recs: &[Record], size: i32) -> bool {
+    var text: bytes = seq_new()
+    var w = strata::writer_new(wd)
+    for rec in &recs {
+        if !strata::write_record(&mut w, &mut text, rec) {
+            print("write_record refused a record")
+            return false
+        }
+    }
+    var r = strata::reader_new(rd)
+    var got = strata::record_new()
+    let n = len(text)
+    var step = size
+    if step <= 0 {
+        step = n + 1
+    }
+    var at = 0
+    var end = 0
+    var index = 0
+    var guard = 0
+    while guard < 3 * n + 10 {
+        guard = guard + 1
+        let last = end >= n
+        match strata::read_record(&mut r, text[at:end], last, &mut got) {
+            Row => {
+                if index >= len(recs) {
+                    print("more records read than written")
+                    return false
+                }
+                if !same_record(&got, &recs[index]) {
+                    print("record differs:")
+                    print(index)
+                    show("text:", &text)
+                    return false
+                }
+                index = index + 1
+            }
+            NeedMore => {
+                at = end
+                end = at + step
+                if end > n {
+                    end = n
+                }
+            }
+            End => { return index == len(recs) }
+            Failed(e) => {
+                var msg: bytes = seq_new()
+                strata::append_error(&mut msg, e)
+                show("read failed:", &msg)
+                return false
+            }
+        }
+    }
+    print("no progress")
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4180, section 2: the format's seven rules and their examples
+// ---------------------------------------------------------------------------
+
+// Rule 1: each record is on a separate line, delimited by CRLF.
+fn test_rfc4180_rule1_records_end_with_crlf() -> bool {
+    return check(strict(), "aaa,bbb,ccc\r\nzzz,yyy,xxx\r\n", "[aaa][bbb][ccc]/[zzz][yyy][xxx]/")
+}
+
+// Rule 2: the last record may or may not have an ending line break.
+fn test_rfc4180_rule2_last_record_without_line_break() -> bool {
+    return check(strict(), "aaa,bbb,ccc\r\nzzz,yyy,xxx", "[aaa][bbb][ccc]/[zzz][yyy][xxx]/")
+}
+
+// Rule 3: an optional header line with the same format as the records.
+fn test_rfc4180_rule3_header_line() -> bool {
+    let text = "field_name,field_name,field_name\r\naaa,bbb,ccc\r\nzzz,yyy,xxx\r\n"
+    return check(strict(), &text, "[field_name][field_name][field_name]/[aaa][bbb][ccc]/[zzz][yyy][xxx]/")
+}
+
+// Rule 4: spaces are part of a field; the last field has no comma after it.
+fn test_rfc4180_rule4_spaces_belong_to_fields() -> bool {
+    return check(strict(), "aaa, bbb ,ccc \r\n", "[aaa][ bbb ][ccc ]/")
+}
+
+// Rule 5: each field may or may not be enclosed in double quotes.
+fn test_rfc4180_rule5_quoted_and_unquoted_fields() -> bool {
+    return check(strict(), "\"aaa\",\"bbb\",\"ccc\"\r\nzzz,yyy,xxx", "[aaa][bbb][ccc]/[zzz][yyy][xxx]/")
+}
+
+// Rule 6: fields with line breaks, double quotes and commas are quoted.
+fn test_rfc4180_rule6_line_break_inside_quotes() -> bool {
+    return check(strict(), "\"aaa\",\"b\r\nbb\",\"ccc\"\r\nzzz,yyy,xxx", "[aaa][b\r\nbb][ccc]/[zzz][yyy][xxx]/")
+}
+
+fn test_rfc4180_rule6_comma_inside_quotes() -> bool {
+    return check(strict(), "\"a,b\",c\r\n", "[a,b][c]/")
+}
+
+// Rule 7: a double quote inside a quoted field is written twice.
+fn test_rfc4180_rule7_doubled_quote() -> bool {
+    return check(strict(), "\"aaa\",\"b\"\"bb\",\"ccc\"", "[aaa][b\"bb][ccc]/")
+}
+
+// ---------------------------------------------------------------------------
+// Reading: records, line ends, empty fields
+// ---------------------------------------------------------------------------
+
+fn test_empty_input_has_no_records() -> bool {
+    return check(strata::csv(), "", "") && check(strict(), "", "")
+}
+
+fn test_single_field_without_line_end() -> bool {
+    return check(strata::csv(), "a", "[a]/")
+}
+
+fn test_line_ends_lf_crlf_cr_mixed() -> bool {
+    return check(strata::csv(), "a\r\nb\rc\nd", "[a]/[b]/[c]/[d]/")
+}
+
+fn test_bare_cr_ends_a_record() -> bool {
+    return check(strata::csv(), "a,b\rc,d\r", "[a][b]/[c][d]/")
+}
+
+fn test_lf_cr_is_two_line_ends() -> bool {
+    var d = strata::csv()
+    d.skip_empty_lines = false
+    return check(d, "a\n\rb", "[a]/[]/[b]/")
+}
+
+fn test_empty_fields() -> bool {
+    return check(strata::csv(), ",\na,\n,b\n,,\n", "[][]/[a][]/[][b]/[][][]/")
+}
+
+fn test_trailing_delimiter_at_end_of_input() -> bool {
+    return check(strata::csv(), "a,", "[a][]/") && check(strata::csv(), ",", "[][]/")
+}
+
+fn test_quoted_empty_field_is_a_record() -> bool {
+    return check(strata::csv(), "\"\"\n\"\",\"\"\n", "[]/[][]/")
+}
+
+fn test_field_quoted_tells_quoted_from_bare() -> bool {
+    let rec = first_record("\"\",,\"a\",a\n")
+    return strata::field_count(&rec) == 4 &&
+        strata::field_quoted(&rec, 0) && !strata::field_quoted(&rec, 1) &&
+        strata::field_quoted(&rec, 2) && !strata::field_quoted(&rec, 3) &&
+        !strata::field_quoted(&rec, 4) && !strata::field_quoted(&rec, -1)
+}
+
+fn test_empty_lines_are_skipped_by_default() -> bool {
+    return check(strata::csv(), "\n\na\n\n\r\n\rb\n\n", "[a]/[b]/") && check(strata::csv(), "\n", "") &&
+        check(strata::csv(), "\r\n\r\n", "")
+}
+
+fn test_empty_lines_kept_as_one_empty_field() -> bool {
+    var d = strata::csv()
+    d.skip_empty_lines = false
+    return check(d, "a\n\nb\n", "[a]/[]/[b]/") && check(d, "a\r\n\r\nb", "[a]/[]/[b]/") &&
+        check(d, "\n\n", "[]/[]/") && check(d, "\r\n", "[]/") && check(d, "", "")
+}
+
+fn test_nul_bytes_are_data() -> bool {
+    return check(strata::csv(), "a\0b,\0\n\"\0\"\n", "[a\0b][\0]/[\0]/")
+}
+
+fn test_non_utf8_bytes_are_data() -> bool {
+    var data: bytes = seq_new()
+    push(data, 255)
+    push(data, ',')
+    push(data, 192)
+    push(data, 128)
+    push(data, '\n')
+    var r = strata::reader_new(strata::csv())
+    var rec = strata::record_new()
+    match strata::read_record(&mut r, &data, true, &mut rec) {
+        Row => { }
+        _ => { return false }
+    }
+    return strata::field_count(&rec) == 2 && strata::field_len(&rec, 0) == 1 &&
+        strata::field_eq(&rec, 0, data[0:1]) && strata::field_eq(&rec, 1, data[2:4])
+}
+
+fn test_end_is_returned_again_after_the_end() -> bool {
+    let data = std::bytes_from_str("a\n")
+    var r = strata::reader_new(strata::csv())
+    var rec = strata::record_new()
+    var seen = 0
+    for i in 0..4 {
+        match strata::read_record(&mut r, &data, true, &mut rec) {
+            Row => { seen = seen + 1 }
+            End => { seen = seen + 10 }
+            _ => { return false }
+        }
+    }
+    return seen == 31
+}
+
+// ---------------------------------------------------------------------------
+// Reading: byte-order mark
+// ---------------------------------------------------------------------------
+
+fn test_bom_is_skipped() -> bool {
+    return check(strata::csv(), "\xEF\xBB\xBFa,b\n", "[a][b]/")
+}
+
+fn test_bom_alone_is_an_empty_input() -> bool {
+    return check(strata::csv(), "\xEF\xBB\xBF", "")
+}
+
+fn test_bom_before_a_quoted_field() -> bool {
+    return check(strict(), "\xEF\xBB\xBF\"a,b\",c", "[a,b][c]/")
+}
+
+fn test_bom_only_at_the_start() -> bool {
+    return check(strata::csv(), "a\n\xEF\xBB\xBFb\n", "[a]/[\xEF\xBB\xBFb]/") &&
+        check(strata::csv(), "\xEF\xBB\xBF\xEF\xBB\xBFb\n", "[\xEF\xBB\xBFb]/")
+}
+
+fn test_partial_bom_is_data() -> bool {
+    var one: bytes = seq_new()
+    push(one, 239)
+    var two: bytes = seq_new()
+    push(two, 239)
+    push(two, 187)
+    var three: bytes = seq_new()
+    push(three, 239)
+    push(three, 187)
+    push(three, 'x')
+    push(three, ',')
+    push(three, 'y')
+    let a = dump_whole(strata::csv(), &one)
+    let b = dump_whole(strata::csv(), &two)
+    let c = dump_whole(strata::csv(), &three)
+    return len(a) == 4 && a[1] == 239 && len(b) == 5 && b[1] == 239 && b[2] == 187 &&
+        len(c) == 9 && c[1] == 239 && c[2] == 187 && c[3] == 'x' &&
+        same_however_split(strata::csv(), &one) && same_however_split(strata::csv(), &two) &&
+        same_however_split(strata::csv(), &three)
+}
+
+fn test_partial_bom_keeps_offsets_right() -> bool {
+    // EF BB, then a quote inside an unquoted field at offset 3.
+    var data: bytes = seq_new()
+    push(data, 239)
+    push(data, 187)
+    std::append_str(&mut data, "a\"b")
+    let whole = dump_whole(strict(), &data)
+    return std::bytes_eq_str(&whole, "!quote@1:3") && same_however_split(strict(), &data)
+}
+
+fn test_bom_bytes_as_delimiter_when_not_a_mark() -> bool {
+    // With EF as the delimiter, "EF BB x" is an empty field and "BB x".
+    var d = strata::csv()
+    d.delimiter = 239
+    var data: bytes = seq_new()
+    push(data, 239)
+    push(data, 187)
+    push(data, 'x')
+    var r = strata::reader_new(d)
+    var rec = strata::record_new()
+    match strata::read_record(&mut r, &data, true, &mut rec) {
+        Row => { }
+        _ => { return false }
+    }
+    return strata::field_count(&rec) == 2 && strata::field_len(&rec, 0) == 0 &&
+        strata::field_eq(&rec, 1, data[1:3]) && same_however_split(d, &data)
+}
+
+fn test_error_offset_counts_the_bom() -> bool {
+    return check(strict(), "\xEF\xBB\xBFa\"b", "!quote@1:4")
+}
+
+// ---------------------------------------------------------------------------
+// Reading: dialect options
+// ---------------------------------------------------------------------------
+
+fn test_tab_delimiter() -> bool {
+    return check(strata::tsv(), "a\tb,c\t\"d\te\"\n1\t2\t3\n", "[a][b,c][d\te]/[1][2][3]/")
+}
+
+fn test_semicolon_delimiter() -> bool {
+    var d = strata::csv()
+    d.delimiter = ';'
+    return check(d, "a;b,c;\"d;e\"\n", "[a][b,c][d;e]/")
+}
+
+fn test_pipe_delimiter() -> bool {
+    var d = strata::csv()
+    d.delimiter = '|'
+    return check(d, "a|b,c|\"d|e\"|\n", "[a][b,c][d|e][]/")
+}
+
+fn test_nul_delimiter() -> bool {
+    var d = strata::csv()
+    d.delimiter = '\0'
+    return check(d, "a\0b,c\0\n", "[a][b,c][]/")
+}
+
+fn test_single_quote_as_quote_byte() -> bool {
+    var d = strict()
+    d.quote = '\''
+    return check(d, "'a,b','it''s',\"x\"\n", "[a,b][it's][\"x\"]/")
+}
+
+fn test_quoting_disabled_plain_tsv() -> bool {
+    var d = strata::tsv()
+    d.quoting = false
+    d.strict = true
+    return check(d, "\"a\tb\"\tc\"d\n\"\"\t\n", "[\"a][b\"][c\"d]/[\"\"][]/")
+}
+
+fn test_quoting_disabled_quote_does_not_hide_line_end() -> bool {
+    var d = strata::csv()
+    d.quoting = false
+    return check(d, "\"a\nb\"", "[\"a]/[b\"]/")
+}
+
+fn test_comment_lines_are_skipped() -> bool {
+    var d = strata::csv()
+    d.comments = true
+    return check(d, "#first\na,b\n# x,\"y\n#\r\nc\r#z", "[a][b]/[c]/")
+}
+
+fn test_comment_byte_only_counts_at_line_start() -> bool {
+    var d = strata::csv()
+    d.comments = true
+    return check(d, "a,#b\n #c\n\"#d\"\nx#\n", "[a][#b]/[ #c]/[#d]/[x#]/")
+}
+
+fn test_comment_byte_is_data_when_comments_are_off() -> bool {
+    return check(strata::csv(), "#a,b\n", "[#a][b]/")
+}
+
+fn test_other_comment_byte() -> bool {
+    var d = strata::csv()
+    d.comments = true
+    d.comment = ';'
+    return check(d, ";note\n#a,b\n", "[#a][b]/")
+}
+
+fn test_comment_inside_quoted_field_is_data() -> bool {
+    var d = strata::csv()
+    d.comments = true
+    return check(d, "\"a\n#b\",c\n", "[a\n#b][c]/")
+}
+
+fn test_comment_lines_do_not_count_as_empty_lines() -> bool {
+    var d = strata::csv()
+    d.comments = true
+    d.skip_empty_lines = false
+    return check(d, "#x\n\n#y\r\na\n", "[]/[a]/")
+}
+
+fn test_trim_unquoted_fields() -> bool {
+    var d = strata::csv()
+    d.trim = true
+    return check(d, " a ,\tb\t, c d ,e\n", "[a][b][c d][e]/")
+}
+
+fn test_trim_keeps_bytes_inside_quotes() -> bool {
+    var d = strata::csv()
+    d.trim = true
+    return check(d, " \" a \" , \"b\"\t,\"\tc\"\n", "[ a ][b][\tc]/")
+}
+
+fn test_trim_blank_field_and_blank_line() -> bool {
+    var d = strata::csv()
+    d.trim = true
+    return check(d, "a,   ,b\n   \n\t", "[a][][b]/[]/[]/")
+}
+
+fn test_trim_at_end_of_input() -> bool {
+    var d = strata::csv()
+    d.trim = true
+    return check(d, "a , b \t", "[a][b]/") && check(d, "a,  ", "[a][]/")
+}
+
+fn test_trim_with_tab_delimiter_keeps_the_tab() -> bool {
+    var d = strata::tsv()
+    d.trim = true
+    return check(d, " a \t b \t\t c\n", "[a][b][][c]/")
+}
+
+fn test_trim_with_space_delimiter_trims_tabs_only() -> bool {
+    var d = strata::csv()
+    d.trim = true
+    d.delimiter = ' '
+    return check(d, "\ta\t b  c\n", "[a][b][][c]/")
+}
+
+fn test_trim_off_keeps_blanks() -> bool {
+    return check(strata::csv(), " a ,\tb\t\n", "[ a ][\tb\t]/")
+}
+
+fn test_no_trim_blank_before_quote_makes_it_unquoted() -> bool {
+    // Without trim the field starts with a space, so the quotes are data.
+    return check(strata::csv(), " \"a\",b\n", "[ \"a\"][b]/") && check(strict(), " \"a\"", "!quote@1:1")
+}
+
+// ---------------------------------------------------------------------------
+// Reading: lenient recovery
+// ---------------------------------------------------------------------------
+
+fn test_lenient_quote_inside_unquoted_field() -> bool {
+    return check(strata::csv(), "a\"b,c\"\nd\"\"e\n", "[a\"b][c\"]/[d\"\"e]/")
+}
+
+fn test_lenient_text_after_closing_quote() -> bool {
+    return check(strata::csv(), "\"ab\"cd,e\n", "[abcd][e]/")
+}
+
+fn test_lenient_quotes_in_text_after_closing_quote() -> bool {
+    return check(strata::csv(), "\"a\"b\"c\",d\n\"a\"b\"\"c\n", "[ab\"c\"][d]/[ab\"\"c]/")
+}
+
+fn test_lenient_unterminated_quote_ends_at_end_of_input() -> bool {
+    return check(strata::csv(), "x,\"abc", "[x][abc]/") && check(strata::csv(), "\"a,b\nc\n", "[a,b\nc\n]/") &&
+        check(strata::csv(), "\"", "[]/") && check(strata::csv(), "\"a\"\"", "[a\"]/")
+}
+
+fn test_lenient_blank_after_closing_quote() -> bool {
+    var t = strata::csv()
+    t.trim = true
+    return check(strata::csv(), "\"a\" ,b\n", "[a ][b]/") && check(t, "\"a\" ,b\n", "[a][b]/") &&
+        check(t, "\"a \" x ,b\n", "[a  x][b]/")
+}
+
+fn test_lenient_field_stays_marked_quoted() -> bool {
+    let rec = first_record("\"a\"b,c\"d\"\n")
+    return strata::field_quoted(&rec, 0) && !strata::field_quoted(&rec, 1) && strata::field_eq_str(&rec, 0, "ab") &&
+        strata::field_eq_str(&rec, 1, "c\"d\"")
+}
+
+// ---------------------------------------------------------------------------
+// Reading: strict errors, with line and offset
+// ---------------------------------------------------------------------------
+
+fn test_strict_quote_in_unquoted_field() -> bool {
+    return check(strict(), "a\"b", "!quote@1:1") && check(strict(), "ab,cd\"", "!quote@1:5")
+}
+
+fn test_strict_quote_in_unquoted_field_on_a_later_line() -> bool {
+    return check(strict(), "x\ny,a\"b\n", "[x]/!quote@2:5")
+}
+
+fn test_strict_text_after_closing_quote() -> bool {
+    return check(strict(), "\"a\"b", "!after@1:3") && check(strict(), "\"a\" ,b", "!after@1:3") &&
+        check(strict(), "p,q\r\n\"a\"\"b\"c\r\n", "[p][q]/!after@2:11")
+}
+
+fn test_strict_unterminated_quote_reports_the_opening_quote() -> bool {
+    return check(strict(), "\"abc", "!open@1:0") && check(strict(), "a,b\nc,\"d\r\ne\n", "[a][b]/!open@2:6") &&
+        check(strict(), "\"", "!open@1:0") && check(strict(), "\"a\"\"", "!open@1:0")
+}
+
+fn test_strict_accepts_closing_quote_at_end_of_input() -> bool {
+    return check(strict(), "\"a\"", "[a]/") && check(strict(), "a,\"\"", "[a][]/")
+}
+
+fn test_strict_trim_allows_blanks_around_quotes() -> bool {
+    var d = strict()
+    d.trim = true
+    return check(d, " \"a\" , \"b\"\t\n\"c\"  ", "[a][b]/[c]/")
+}
+
+fn test_strict_trim_rejects_text_after_blanks() -> bool {
+    var d = strict()
+    d.trim = true
+    return check(d, "\"a\" x", "!after@1:4") && check(d, "\"a\" \"b\"", "!after@1:4") && check(d, "a \"b\"", "!quote@1:2")
+}
+
+fn test_error_line_counts_cr_lf_and_quoted_line_ends() -> bool {
+    // Lines: 1 `"a` 2 `b"` 3 `"c` 4 `d"` 5 `x"y`.
+    return check(strict(), "\"a\r\nb\"\n\"c\rd\"\nx\"y", "[a\r\nb]/[c\rd]/!quote@5:14")
+}
+
+fn test_error_line_counts_comments_and_empty_lines() -> bool {
+    var d = strict()
+    d.comments = true
+    return check(d, "#one\n\n\r\na\r\"b\"c", "[a]/!after@5:13")
+}
+
+fn test_error_is_sticky() -> bool {
+    let data = std::bytes_from_str("a\"b\nc,d\n")
+    var r = strata::reader_new(strict())
+    var rec = strata::record_new()
+    var out: bytes = seq_new()
+    for i in 0..3 {
+        match strata::read_record(&mut r, &data, true, &mut rec) {
+            Failed(e) => { dump_error(&mut out, e) }
+            _ => { return false }
+        }
+    }
+    return is_text(&out, "!quote@1:1!quote@1:1!quote@1:1")
+}
+
+fn test_append_error_text() -> bool {
+    var out: bytes = seq_new()
+    strata::append_error(&mut out, ReadError { kind: ErrorKind::TextAfterQuote, line: 3, offset: 41 })
+    push(out, '\n')
+    strata::append_error(&mut out, ReadError { kind: ErrorKind::QuoteInUnquotedField, line: 1, offset: 0 })
+    push(out, '\n')
+    strata::append_error(&mut out, ReadError { kind: ErrorKind::UnterminatedQuote, line: 2, offset: 9 })
+    return is_text(&out, "line 3, byte 41: text after a closing quote\nline 1, byte 0: quote inside an unquoted field\nline 2, byte 9: quoted field is never closed")
+}
+
+fn test_append_error_text_for_limits_and_misuse() -> bool {
+    var kinds: [ErrorKind] = seq_new()
+    push(kinds, ErrorKind::FieldTooLong)
+    push(kinds, ErrorKind::TooManyFields)
+    push(kinds, ErrorKind::RecordTooLong)
+    push(kinds, ErrorKind::BadDialect)
+    push(kinds, ErrorKind::BufferChanged)
+    var out: bytes = seq_new()
+    for k in kinds {
+        var one: bytes = seq_new()
+        strata::append_error(&mut one, ReadError { kind: k, line: 7, offset: 8 })
+        if !std::bytes_starts_with_str(&one, "line 7, byte 8: ") || len(one) < 30 {
+            return false
+        }
+        std::append_bytes(&mut out, one[16:20])
+    }
+    return is_text(&out, "fielrecorecothe the ")
+}
+
+// ---------------------------------------------------------------------------
+// Reading: limits
+// ---------------------------------------------------------------------------
+
+fn test_limit_field_bytes_unquoted() -> bool {
+    var d = strata::csv()
+    d.max_field_bytes = 3
+    return check(d, "abc,de,fgh\n", "[abc][de][fgh]/") && check(d, "ab,abcd", "!field@1:6")
+}
+
+fn test_limit_field_bytes_quoted() -> bool {
+    var d = strata::csv()
+    d.max_field_bytes = 3
+    return check(d, "\"abc\",\"a\"\"b\"\n", "[abc][a\"b]/") && check(d, "\"abcd\"", "!field@1:4")
+}
+
+fn test_limit_field_bytes_escaped_quote_and_line_end() -> bool {
+    var d = strata::csv()
+    d.max_field_bytes = 3
+    return check(d, "\"abc\"\"\"", "!field@1:5") && check(d, "\"abc\n\"", "!field@1:4") &&
+        check(d, "\"ab\"\"c\"", "!field@1:5")
+}
+
+fn test_limit_field_bytes_applies_before_trimming() -> bool {
+    var d = strata::csv()
+    d.trim = true
+    d.max_field_bytes = 3
+    return check(d, "  abc,  ab \n", "[abc][ab]/") && check(d, "ab  ", "!field@1:3")
+}
+
+fn test_limit_fields() -> bool {
+    var d = strata::csv()
+    d.max_fields = 2
+    return check(d, "a,b\nc\n", "[a][b]/[c]/") && check(d, "a,b\na,b,c", "[a][b]/!fields@2:7") &&
+        check(d, "\"a\",\"b\",", "!fields@1:7")
+}
+
+fn test_limit_fields_one() -> bool {
+    var d = strata::csv()
+    d.max_fields = 1
+    return check(d, "a\nb\n", "[a]/[b]/") && check(d, ",", "!fields@1:0")
+}
+
+fn test_limit_record_bytes() -> bool {
+    var d = strata::csv()
+    d.max_record_bytes = 4
+    return check(d, "ab,cd\na,b,c,d\n", "[ab][cd]/[a][b][c][d]/") && check(d, "ab,cde", "!record@1:5") &&
+        check(d, "ab,\"cd\"\"\"", "!record@1:7") && check(d, "\"abcd\n\"", "!record@1:5")
+}
+
+fn test_limits_hold_in_strict_mode_too() -> bool {
+    var d = strict()
+    d.max_field_bytes = 2
+    return check(d, "ab\nabc\n", "[ab]/!field@2:5")
+}
+
+fn test_limit_stops_a_huge_field_early() -> bool {
+    // A million bytes with no delimiter: the reader gives up after 100, and
+    // the record never grows past the limit.
+    var d = strata::csv()
+    d.max_field_bytes = 100
+    var data: bytes = seq_new()
+    for i in 0..1000000 {
+        push(data, 'x')
+    }
+    var r = strata::reader_new(d)
+    var rec = strata::record_new()
+    match strata::read_record(&mut r, &data, false, &mut rec) {
+        Failed(e) => {
+            match e.kind {
+                FieldTooLong => { return e.offset == 100 && e.line == 1 && len(rec.data) <= 100 }
+                _ => { return false }
+            }
+        }
+        _ => { return false }
+    }
+}
+
+fn test_limit_stops_many_fields_early() -> bool {
+    var d = strata::csv()
+    d.max_fields = 50
+    var data: bytes = seq_new()
+    for i in 0..100000 {
+        push(data, ',')
+    }
+    var r = strata::reader_new(d)
+    var rec = strata::record_new()
+    match strata::read_record(&mut r, &data, false, &mut rec) {
+        Failed(e) => {
+            match e.kind {
+                TooManyFields => { return e.offset == 49 && len(rec.ends) <= 50 }
+                _ => { return false }
+            }
+        }
+        _ => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading: bad dialects and misuse
+// ---------------------------------------------------------------------------
+
+fn test_dialect_ok_accepts_the_built_in_dialects() -> bool {
+    var plain = strata::tsv()
+    plain.quoting = false
+    // With quoting off the quote byte is not looked at.
+    plain.quote = '\t'
+    return strata::dialect_ok(&strata::csv()) && strata::dialect_ok(&strata::tsv()) && strata::dialect_ok(&plain)
+}
+
+fn test_dialect_ok_rejects_bad_delimiters_and_quotes() -> bool {
+    var a = strata::csv()
+    a.delimiter = '\n'
+    var b = strata::csv()
+    b.delimiter = '\r'
+    var c = strata::csv()
+    c.delimiter = '"'
+    var e = strata::csv()
+    e.quote = '\n'
+    var f = strata::csv()
+    f.quote = '\r'
+    return !strata::dialect_ok(&a) && !strata::dialect_ok(&b) && !strata::dialect_ok(&c) &&
+        !strata::dialect_ok(&e) && !strata::dialect_ok(&f)
+}
+
+fn test_dialect_ok_rejects_bad_comment_bytes() -> bool {
+    var a = strata::csv()
+    a.comments = true
+    a.comment = ','
+    var b = strata::csv()
+    b.comments = true
+    b.comment = '"'
+    var c = strata::csv()
+    c.comments = true
+    c.comment = '\n'
+    var e = strata::csv()
+    e.comments = true
+    e.comment = '\r'
+    // The same bytes are fine while comments are off.
+    var f = strata::csv()
+    f.comment = ','
+    return !strata::dialect_ok(&a) && !strata::dialect_ok(&b) && !strata::dialect_ok(&c) &&
+        !strata::dialect_ok(&e) && strata::dialect_ok(&f)
+}
+
+fn test_dialect_ok_rejects_bad_limits() -> bool {
+    var a = strata::csv()
+    a.max_field_bytes = 0
+    var b = strata::csv()
+    b.max_fields = 0
+    var c = strata::csv()
+    c.max_record_bytes = -1
+    var e = strata::csv()
+    e.max_record_bytes = 1073741825
+    var f = strata::csv()
+    f.max_record_bytes = 1073741824
+    f.max_field_bytes = 2147483647
+    f.max_fields = 2147483647
+    return !strata::dialect_ok(&a) && !strata::dialect_ok(&b) && !strata::dialect_ok(&c) &&
+        !strata::dialect_ok(&e) && strata::dialect_ok(&f)
+}
+
+fn test_reader_with_bad_dialect_fails() -> bool {
+    var d = strata::csv()
+    d.delimiter = '\n'
+    return check(d, "a,b\n", "!dialect@1:0") && check(d, "", "!dialect@1:0")
+}
+
+fn test_shorter_buffer_is_reported_not_trapped() -> bool {
+    let long = std::bytes_from_str("a,b\nc,d\ne,f\n")
+    var r = strata::reader_new(strata::csv())
+    var rec = strata::record_new()
+    match strata::read_record(&mut r, &long, false, &mut rec) {
+        Row => { }
+        _ => { return false }
+    }
+    match strata::read_record(&mut r, &long, false, &mut rec) {
+        Row => { }
+        _ => { return false }
+    }
+    // The reader is 8 bytes into the buffer; a 3-byte one cannot be the same.
+    var out: bytes = seq_new()
+    match strata::read_record(&mut r, long[0:3], false, &mut rec) {
+        Failed(e) => { dump_error(&mut out, e) }
+        _ => { return false }
+    }
+    return is_text(&out, "!buffer@3:8")
+}
+
+fn test_huge_limits_do_not_overflow() -> bool {
+    var d = strata::csv()
+    d.max_field_bytes = 2147483647
+    d.max_fields = 2147483647
+    d.max_record_bytes = 1073741824
+    return check(d, "a,\"b\"\"c\"\n\"d\ne\",f", "[a][b\"c]/[d\ne][f]/")
+}
+
+// ---------------------------------------------------------------------------
+// Reading: positions and record reuse
+// ---------------------------------------------------------------------------
+
+fn test_record_line_and_offset() -> bool {
+    let data = std::bytes_from_str("\xEF\xBB\xBFa,b\r\n\r\n\"c\nd\"\n#x\ne")
+    var d = strata::csv()
+    d.comments = true
+    var r = strata::reader_new(d)
+    var rec = strata::record_new()
+    var out: bytes = seq_new()
+    var going = true
+    while going {
+        match strata::read_record(&mut r, &data, true, &mut rec) {
+            Row => {
+                std::append_i64_decimal(&mut out, rec.line)
+                push(out, ':')
+                std::append_i64_decimal(&mut out, rec.offset)
+                push(out, ' ')
+            }
+            _ => { going = false }
+        }
+    }
+    return is_text(&out, "1:3 3:10 6:19 ")
+}
+
+fn test_record_line_of_a_kept_empty_line() -> bool {
+    let data = std::bytes_from_str("a\n\nb")
+    var d = strata::csv()
+    d.skip_empty_lines = false
+    var r = strata::reader_new(d)
+    var rec = strata::record_new()
+    var out: bytes = seq_new()
+    for i in 0..3 {
+        let res = strata::read_record(&mut r, &data, true, &mut rec)
+        std::append_i64_decimal(&mut out, rec.line)
+        push(out, ':')
+        std::append_i64_decimal(&mut out, rec.offset)
+        push(out, ' ')
+    }
+    return is_text(&out, "1:0 2:2 3:3 ")
+}
+
+fn test_reader_line_offset_and_record_count() -> bool {
+    let data = std::bytes_from_str("a,b\n\"c\nd\"\ne")
+    var r = strata::reader_new(strata::csv())
+    var rec = strata::record_new()
+    if strata::reader_line(&r) != 1 || strata::reader_offset(&r) != 0 || r.records != 0 {
+        return false
+    }
+    let a = strata::read_record(&mut r, &data, true, &mut rec)
+    if strata::reader_line(&r) != 2 || strata::reader_offset(&r) != 4 || r.records != 1 {
+        return false
+    }
+    let b = strata::read_record(&mut r, &data, true, &mut rec)
+    if strata::reader_line(&r) != 4 || strata::reader_offset(&r) != 10 || r.records != 2 {
+        return false
+    }
+    let c = strata::read_record(&mut r, &data, true, &mut rec)
+    let e = strata::read_record(&mut r, &data, true, &mut rec)
+    return strata::reader_line(&r) == 4 && strata::reader_offset(&r) == 11 && r.records == 3
+}
+
+fn test_reader_offset_spans_buffers() -> bool {
+    let data = std::bytes_from_str("ab,cd\nef")
+    var r = strata::reader_new(strata::csv())
+    var rec = strata::record_new()
+    let a = strata::read_record(&mut r, data[0:4], false, &mut rec)
+    if strata::reader_offset(&r) != 4 {
+        return false
+    }
+    let b = strata::read_record(&mut r, data[4:8], false, &mut rec)
+    if strata::reader_offset(&r) != 6 || rec.offset != 0 {
+        return false
+    }
+    let c = strata::read_record(&mut r, data[4:8], true, &mut rec)
+    return strata::reader_offset(&r) == 8 && rec.offset == 6 && rec.line == 2
+}
+
+fn test_record_storage_is_reused() -> bool {
+    // One long record, then many short ones: the buffers never grow again and
+    // a short record does not show bytes of the long one.
+    var data: bytes = seq_new()
+    for i in 0..500 {
+        std::append_str(&mut data, "field,")
+    }
+    std::append_str(&mut data, "end\n")
+    for i in 0..200 {
+        std::append_str(&mut data, "a,\"b\"\"\",c\n")
+    }
+    var r = strata::reader_new(strata::csv())
+    var rec = strata::record_new()
+    let first = strata::read_record(&mut r, &data, true, &mut rec)
+    if strata::field_count(&rec) != 501 || !strata::field_eq_str(&rec, 500, "end") {
+        return false
+    }
+    let data_len = len(rec.data)
+    let ends_len = len(rec.ends)
+    var rows = 0
+    var going = true
+    while going {
+        match strata::read_record(&mut r, &data, true, &mut rec) {
+            Row => {
+                rows = rows + 1
+                if strata::field_count(&rec) != 3 || !strata::field_eq_str(&rec, 1, "b\"") || rec.used != 4 {
+                    return false
+                }
+            }
+            _ => { going = false }
+        }
+    }
+    return rows == 200 && len(rec.data) == data_len && len(rec.ends) == ends_len && len(rec.quoted) == ends_len
+}
+
+fn test_reader_copy_is_a_snapshot() -> bool {
+    let data = std::bytes_from_str("a\nb\nc\n")
+    var r = strata::reader_new(strata::csv())
+    var rec = strata::record_new()
+    let first = strata::read_record(&mut r, &data, true, &mut rec)
+    var saved = r
+    let second = strata::read_record(&mut r, &data, true, &mut rec)
+    let third = strata::read_record(&mut r, &data, true, &mut rec)
+    if !strata::field_eq_str(&rec, 0, "c") {
+        return false
+    }
+    let again = strata::read_record(&mut saved, &data, true, &mut rec)
+    return strata::field_eq_str(&rec, 0, "b")
+}
+
+// ---------------------------------------------------------------------------
+// Field access
+// ---------------------------------------------------------------------------
+
+fn test_field_count_len_start_end() -> bool {
+    let rec = first_record("ab,,\"c,d\"\n")
+    return strata::field_count(&rec) == 3 && strata::field_len(&rec, 0) == 2 && strata::field_len(&rec, 1) == 0 &&
+        strata::field_len(&rec, 2) == 3 && strata::field_start(&rec, 0) == 0 && strata::field_end(&rec, 0) == 2 &&
+        strata::field_start(&rec, 1) == 2 && strata::field_end(&rec, 1) == 2 && strata::field_start(&rec, 2) == 2 &&
+        strata::field_end(&rec, 2) == 5 && rec.used == 5
+}
+
+fn test_field_slice_without_copy() -> bool {
+    let rec = first_record("ab,cde,f\n")
+    return std::bytes_eq_str(rec.data[strata::field_start(&rec, 1):strata::field_end(&rec, 1)], "cde")
+}
+
+fn test_field_access_with_bad_index() -> bool {
+    let rec = first_record("ab,cd\n")
+    var out: bytes = seq_new()
+    let copy = strata::field_bytes(&rec, 2)
+    return strata::field_len(&rec, 2) == -1 && strata::field_len(&rec, -1) == -1 &&
+        strata::field_start(&rec, 2) == 0 && strata::field_end(&rec, 2) == 0 &&
+        strata::field_start(&rec, -1) == 0 && strata::field_end(&rec, -5) == 0 &&
+        !strata::field_append(&rec, 2, &mut out) && !strata::field_append(&rec, -1, &mut out) && len(out) == 0 &&
+        len(copy) == 0 && !strata::field_eq_str(&rec, 2, "") && !strata::field_eq(&rec, -1, out[0:0]) &&
+        no_i64(strata::field_i64(&rec, 2)) && no_f64(strata::field_f64(&rec, -1)) &&
+        std::bytes_eq_str(rec.data[strata::field_start(&rec, 9):strata::field_end(&rec, 9)], "")
+}
+
+fn test_field_append_and_field_bytes() -> bool {
+    let rec = first_record("ab,\"c\"\"d\",\n")
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "<")
+    let a = strata::field_append(&rec, 1, &mut out)
+    let b = strata::field_append(&rec, 2, &mut out)
+    let c = strata::field_append(&rec, 0, &mut out)
+    let copy = strata::field_bytes(&rec, 1)
+    return a && b && c && is_text(&out, "<c\"dab") && is_text(&copy, "c\"d")
+}
+
+fn test_field_eq_and_field_eq_str() -> bool {
+    let rec = first_record("abc,,ABC\n")
+    let abc = std::bytes_from_str("abc")
+    return strata::field_eq_str(&rec, 0, "abc") && !strata::field_eq_str(&rec, 0, "ab") &&
+        !strata::field_eq_str(&rec, 0, "abcd") && strata::field_eq_str(&rec, 1, "") &&
+        !strata::field_eq_str(&rec, 2, "abc") && strata::field_eq(&rec, 0, &abc) &&
+        strata::field_eq(&rec, 0, abc[0:3]) && !strata::field_eq(&rec, 2, &abc) && strata::field_eq(&rec, 1, abc[1:1])
+}
+
+fn test_field_i64() -> bool {
+    let rec = first_record("0,-17,9223372036854775807,-9223372036854775808,007,\"42\"\n")
+    return is_i64(strata::field_i64(&rec, 0), 0) && is_i64(strata::field_i64(&rec, 1), -17) &&
+        is_i64(strata::field_i64(&rec, 2), 9223372036854775807) &&
+        is_i64(strata::field_i64(&rec, 3), -9223372036854775807 - 1) && is_i64(strata::field_i64(&rec, 4), 7) &&
+        is_i64(strata::field_i64(&rec, 5), 42)
+}
+
+fn test_field_i64_rejects() -> bool {
+    let rec = first_record(",+1, 1,1 ,1.0,9223372036854775808,-,1e3,0x10,--1\n")
+    for i in 0..strata::field_count(&rec) {
+        if !no_i64(strata::field_i64(&rec, i)) {
+            print(i)
+            return false
+        }
+    }
+    return strata::field_count(&rec) == 10
+}
+
+fn test_field_f64() -> bool {
+    let rec = first_record("0,1.5,-2.25,1e3,+7,6.02E23,0.1,123456789\n")
+    return is_f64(strata::field_f64(&rec, 0), 0.0) && is_f64(strata::field_f64(&rec, 1), 1.5) &&
+        is_f64(strata::field_f64(&rec, 2), -2.25) && is_f64(strata::field_f64(&rec, 3), 1000.0) &&
+        is_f64(strata::field_f64(&rec, 4), 7.0) && is_f64(strata::field_f64(&rec, 5), 6.02e23) &&
+        is_f64(strata::field_f64(&rec, 6), 0.1) && is_f64(strata::field_f64(&rec, 7), 123456789.0)
+}
+
+fn test_field_f64_rejects() -> bool {
+    let rec = first_record(", 1,1 ,abc,inf,nan,1e999,.5,5.,1.2.3,0x1p3\n")
+    for i in 0..strata::field_count(&rec) {
+        if !no_f64(strata::field_f64(&rec, i)) {
+            print(i)
+            return false
+        }
+    }
+    return strata::field_count(&rec) == 11
+}
+
+fn test_record_push_clear_and_reuse() -> bool {
+    var rec = strata::record_new()
+    if strata::field_count(&rec) != 0 || strata::field_len(&rec, 0) != -1 {
+        return false
+    }
+    strata::record_push_str(&mut rec, "alpha")
+    strata::record_push_str(&mut rec, "")
+    strata::record_push(&mut rec, &std::bytes_from_str("b\0c"))
+    if strata::field_count(&rec) != 3 || !strata::field_eq_str(&rec, 0, "alpha") || !strata::field_eq_str(&rec, 1, "") ||
+        !strata::field_eq_str(&rec, 2, "b\0c") || strata::field_quoted(&rec, 0) {
+        return false
+    }
+    strata::record_clear(&mut rec)
+    if strata::field_count(&rec) != 0 || rec.used != 0 {
+        return false
+    }
+    strata::record_push_str(&mut rec, "z")
+    return strata::field_count(&rec) == 1 && strata::field_eq_str(&rec, 0, "z") && strata::field_len(&rec, 0) == 1
+}
+
+// ---------------------------------------------------------------------------
+// Headers
+// ---------------------------------------------------------------------------
+
+fn test_column_exact() -> bool {
+    let h = first_record("id,Name,\"unit price\",,name\n")
+    return strata::column(&h, "id") == 0 && strata::column(&h, "Name") == 1 && strata::column(&h, "unit price") == 2 &&
+        strata::column(&h, "") == 3 && strata::column(&h, "name") == 4
+}
+
+fn test_column_not_found() -> bool {
+    let h = first_record("id,Name\n")
+    let empty = strata::record_new()
+    return strata::column(&h, "ID") == -1 && strata::column(&h, "i") == -1 && strata::column(&h, "idx") == -1 &&
+        strata::column(&h, "") == -1 && strata::column(&empty, "id") == -1 && strata::column_ignore_case(&empty, "") == -1
+}
+
+fn test_column_ignore_case() -> bool {
+    let h = first_record("id,Name,UNIT_Price,name\n")
+    return strata::column_ignore_case(&h, "ID") == 0 && strata::column_ignore_case(&h, "name") == 1 &&
+        strata::column_ignore_case(&h, "NAME") == 1 && strata::column_ignore_case(&h, "unit_price") == 2 &&
+        strata::column_ignore_case(&h, "unit-price") == -1
+}
+
+fn test_column_ignore_case_is_ascii_only() -> bool {
+    // `[` and `{` differ by the case bit but are not letters; É and é differ.
+    let h = first_record("a[b,É\n")
+    return strata::column_ignore_case(&h, "A[B") == 0 && strata::column_ignore_case(&h, "a{b") == -1 &&
+        strata::column_ignore_case(&h, "é") == -1 && strata::column_ignore_case(&h, "É") == 1
+}
+
+fn test_column_bytes() -> bool {
+    let h = first_record("id,Name\n")
+    let name = std::bytes_from_str("xNAMEx")
+    return strata::column_bytes(&h, name[1:5], true) == 1 && strata::column_bytes(&h, name[1:5], false) == -1 &&
+        strata::column_bytes(&h, name[1:1], false) == -1
+}
+
+fn test_duplicate_column_none() -> bool {
+    let h = first_record("id,name,Name,\n")
+    let empty = strata::record_new()
+    return strata::duplicate_column(&h, false) == -1 && strata::duplicate_column(&empty, false) == -1 &&
+        strata::duplicate_column(&empty, true) == -1
+}
+
+fn test_duplicate_column_exact() -> bool {
+    let h = first_record("id,name,x,name,id\n")
+    let blanks = first_record("a,,b,\n")
+    return strata::duplicate_column(&h, false) == 3 && strata::duplicate_column(&blanks, false) == 3
+}
+
+fn test_duplicate_column_ignore_case() -> bool {
+    let h = first_record("id,name,x,NAME\n")
+    return strata::duplicate_column(&h, false) == -1 && strata::duplicate_column(&h, true) == 3
+}
+
+fn test_duplicate_column_is_not_fooled_by_field_boundaries() -> bool {
+    // "ab","c" and "a","bc" have the same bytes end to end.
+    let h = first_record("ab,c,a,bc\n")
+    return strata::duplicate_column(&h, false) == -1
+}
+
+fn test_header_then_rows_by_column() -> bool {
+    let data = std::bytes_from_str("name,qty,price\npear,3,0.5\napple,10,0.25\n")
+    var r = strata::reader_new(strata::csv())
+    var header = strata::record_new()
+    let h = strata::read_record(&mut r, &data, true, &mut header)
+    let qty = strata::column(&header, "qty")
+    let price = strata::column_ignore_case(&header, "PRICE")
+    var rec = strata::record_new()
+    var total = 0.0
+    var going = true
+    while going {
+        match strata::read_record(&mut r, &data, true, &mut rec) {
+            Row => {
+                match strata::field_i64(&rec, qty) {
+                    Some(n) => {
+                        match strata::field_f64(&rec, price) {
+                            Some(p) => { total = total + (n as f64) * p }
+                            None => { return false }
+                        }
+                    }
+                    None => { return false }
+                }
+            }
+            _ => { going = false }
+        }
+    }
+    return qty == 1 && price == 2 && total == 4.0
+}
+
+// ---------------------------------------------------------------------------
+// Incremental input
+// ---------------------------------------------------------------------------
+
+fn tricky() -> bytes {
+    var data: bytes = seq_new()
+    std::append_str(&mut data, "\xEF\xBB\xBFid,\"na\"\"me\",note\r\n")
+    std::append_str(&mut data, "#comment, \"with quote\r\n")
+    std::append_str(&mut data, "1,\"multi\r\nline, \"\"quoted\"\"\",  padded \t\n")
+    std::append_str(&mut data, "\r\n\n\r")
+    std::append_str(&mut data, "2,,\"\"\r")
+    std::append_str(&mut data, " \"a\" ,\"b\"x,c\"d\n")
+    std::append_str(&mut data, "\"tail\"\"\"\"\",last")
+    return data
+}
+
+fn test_split_at_every_offset_lenient() -> bool {
+    return same_however_split(strata::csv(), &tricky())
+}
+
+fn test_split_at_every_offset_strict() -> bool {
+    // Strict stops at the quote in the second line (comments are off): the
+    // record before it and the error's position must not depend on the split.
+    let data = tricky()
+    let whole = dump_whole(strict(), &data)
+    return same_however_split(strict(), &data) && is_text(&whole, "[id][na\"me][note]/!quote@2:31")
+}
+
+fn test_split_at_every_offset_with_trim_and_comments() -> bool {
+    var d = strata::csv()
+    d.trim = true
+    d.comments = true
+    d.skip_empty_lines = false
+    return same_however_split(d, &tricky())
+}
+
+fn test_split_at_every_offset_strict_trim() -> bool {
+    var d = strict()
+    d.trim = true
+    d.comments = true
+    let data = std::bytes_from_str(" \"a\" , \"b \"\"x\"\"\" \r\n#c\r\n  d  ,\"e\r\nf\"\t\r\"g\" h")
+    let whole = dump_whole(d, &data)
+    return same_however_split(d, &data) && is_text(&whole, "[a][b \"x\"]/[d][e\r\nf]/!after@5:41")
+}
+
+fn test_split_at_every_offset_plain_tsv() -> bool {
+    var d = strata::tsv()
+    d.quoting = false
+    let data = std::bytes_from_str("a\t\"b\r\nc\"\td\r\r\n\te\t")
+    let whole = dump_whole(d, &data)
+    return same_however_split(d, &data) && is_text(&whole, "[a][\"b]/[c\"][d]/[][e][]/")
+}
+
+fn test_split_tricky_expected_records() -> bool {
+    // The same document, spelled out once, so the split tests compare
+    // against something known to be right.
+    var d = strata::csv()
+    d.comments = true
+    let whole = dump_whole(d, &tricky())
+    return is_text(&whole, "[id][na\"me][note]/[1][multi\r\nline, \"quoted\"][  padded \t]/[2][][]/[ \"a\" ][bx][c\"d]/[tail\"\"][last]/")
+}
+
+fn test_need_more_then_end_with_an_empty_last_buffer() -> bool {
+    let data = std::bytes_from_str("a,b\nc,\"d")
+    var r = strata::reader_new(strata::csv())
+    var rec = strata::record_new()
+    var out: bytes = seq_new()
+    if !feed(&mut r, &mut rec, &data, false, &mut out) {
+        return false
+    }
+    // The second record is still open: only the first has been returned.
+    if !is_text(&out, "[a][b]/") {
+        return false
+    }
+    let more = std::bytes_from_str("\"\"e\",f")
+    if !feed(&mut r, &mut rec, &more, false, &mut out) {
+        return false
+    }
+    let done = feed(&mut r, &mut rec, more[0:0], true, &mut out)
+    return !done && is_text(&out, "[a][b]/[c][d\"e][f]/")
+}
+
+fn test_need_more_on_empty_buffers() -> bool {
+    var r = strata::reader_new(strata::csv())
+    var rec = strata::record_new()
+    let none: bytes = seq_new()
+    for i in 0..3 {
+        match strata::read_record(&mut r, &none, false, &mut rec) {
+            NeedMore => { }
+            _ => { return false }
+        }
+    }
+    match strata::read_record(&mut r, &none, true, &mut rec) {
+        End => { return true }
+        _ => { return false }
+    }
+}
+
+fn test_crlf_split_between_buffers() -> bool {
+    var d = strata::csv()
+    d.skip_empty_lines = false
+    let a = std::bytes_from_str("x\r")
+    let b = std::bytes_from_str("\ny\r")
+    let c = std::bytes_from_str("z")
+    var r = strata::reader_new(d)
+    var rec = strata::record_new()
+    var out: bytes = seq_new()
+    let one = feed(&mut r, &mut rec, &a, false, &mut out)
+    let two = feed(&mut r, &mut rec, &b, false, &mut out)
+    let three = feed(&mut r, &mut rec, &c, true, &mut out)
+    return one && two && !three && is_text(&out, "[x]/[y]/[z]/") && strata::reader_line(&r) == 3
+}
+
+fn test_escaped_quote_split_between_buffers() -> bool {
+    let a = std::bytes_from_str("\"a\"")
+    let b = std::bytes_from_str("\"b\"")
+    let c = std::bytes_from_str(",c\n")
+    var r = strata::reader_new(strict())
+    var rec = strata::record_new()
+    var out: bytes = seq_new()
+    let one = feed(&mut r, &mut rec, &a, false, &mut out)
+    let two = feed(&mut r, &mut rec, &b, false, &mut out)
+    let three = feed(&mut r, &mut rec, &c, true, &mut out)
+    return one && two && !three && is_text(&out, "[a\"b][c]/")
+}
+
+fn test_bom_split_between_buffers() -> bool {
+    let data = std::bytes_from_str("\xEF\xBB\xBFa,b\n")
+    return same_however_split(strata::csv(), &data) && is_text(&dump_chunks(strata::csv(), &data, 1), "[a][b]/")
+}
+
+fn test_field_spanning_many_buffers() -> bool {
+    // One quoted field of 300000 bytes read in 1000-byte buffers. Each byte is
+    // consumed once, so this is quick; the record ends up holding the field.
+    var data: bytes = seq_new()
+    std::append_str(&mut data, "k,\"")
+    for i in 0..100000 {
+        std::append_str(&mut data, "ab\n")
+    }
+    std::append_str(&mut data, "\",z\n")
+    var r = strata::reader_new(strict())
+    var rec = strata::record_new()
+    let n = len(data)
+    var at = 0
+    var rows = 0
+    var calls = 0
+    while at < n {
+        var end = at + 1000
+        if end > n {
+            end = n
+        }
+        var more = false
+        while !more {
+            calls = calls + 1
+            match strata::read_record(&mut r, data[at:end], end == n, &mut rec) {
+                Row => { rows = rows + 1 }
+                NeedMore => { more = true }
+                End => { more = true }
+                Failed(e) => { return false }
+            }
+        }
+        at = end
+    }
+    return rows == 1 && strata::field_count(&rec) == 3 && strata::field_len(&rec, 1) == 300000 &&
+        strata::field_eq_str(&rec, 2, "z") && strata::reader_line(&r) == 100002 && calls < 400
+}
+
+fn test_chunked_errors_match_whole_parse() -> bool {
+    let a = std::bytes_from_str("a,b\r\n\"c\r\nd\",e\r\nf,\"g\"h\r\n")
+    let b = std::bytes_from_str("one\ntwo,\"open\nline\nline")
+    var small = strict()
+    small.max_field_bytes = 4
+    let c = std::bytes_from_str("abcd,\"ab\"\"c\",\"abc\"\"d\"\n")
+    return same_however_split(strict(), &a) && is_text(&dump_whole(strict(), &a), "[a][b]/[c\r\nd][e]/!after@4:20") &&
+        same_however_split(strict(), &b) && is_text(&dump_whole(strict(), &b), "[one]/!open@2:8") &&
+        same_however_split(small, &c) && is_text(&dump_whole(small, &c), "!field@1:19")
+}
+
+// ---------------------------------------------------------------------------
+// Hostile input: no trap, no endless loop
+// ---------------------------------------------------------------------------
+
+// Every prefix of `data`, parsed whole: the rendering must end with a record
+// or an error, and lenient mode with default limits must never fail.
+fn prefixes_are_clean(d: Dialect, data: &[u8], may_fail: bool) -> bool {
+    for cut in 0..len(data) + 1 {
+        let got = dump_whole(d, data[0:cut])
+        if std::bytes_find_str(&got, "!no-progress", 0) >= 0 || std::bytes_find_str(&got, "!needmore", 0) >= 0 {
+            print(cut)
+            return false
+        }
+        if !may_fail && std::bytes_find_str(&got, "!", 0) >= 0 && std::bytes_find_str(data[0:cut], "!", 0) < 0 {
+            print(cut)
+            show("lenient parse failed:", &got)
+            return false
+        }
+        let chunked = dump_chunks(d, data[0:cut], 3)
+        if !std::bytes_eq(&got, &chunked) {
+            print(cut)
+            return false
+        }
+    }
+    return true
+}
+
+fn test_truncated_at_every_offset_lenient() -> bool {
+    var d = strata::csv()
+    d.comments = true
+    d.trim = true
+    return prefixes_are_clean(strata::csv(), &tricky(), false) && prefixes_are_clean(d, &tricky(), false)
+}
+
+fn test_truncated_at_every_offset_strict() -> bool {
+    var d = strict()
+    d.comments = true
+    d.trim = true
+    return prefixes_are_clean(strict(), &tricky(), true) && prefixes_are_clean(d, &tricky(), true)
+}
+
+fn test_truncated_at_every_offset_with_small_limits() -> bool {
+    var d = strata::csv()
+    d.max_field_bytes = 5
+    d.max_fields = 2
+    d.max_record_bytes = 8
+    return prefixes_are_clean(d, &tricky(), true)
+}
+
+fn test_truncated_strict_document_gives_records_or_one_error() -> bool {
+    // A valid strict document cut anywhere is either valid or fails with an
+    // unterminated quote; nothing else.
+    let data = std::bytes_from_str("a,\"b\"\"c\"\r\n\"d\r\ne\",f\r\n\"\",\"g,h\"\r\n")
+    for cut in 0..len(data) + 1 {
+        let got = dump_whole(strict(), data[0:cut])
+        let bang = std::bytes_find_str(&got, "!", 0)
+        if bang >= 0 && std::bytes_find_str(&got, "!open@", 0) != bang {
+            print(cut)
+            show("got:", &got)
+            return false
+        }
+    }
+    return true
+}
+
+fn test_every_byte_value_in_every_position() -> bool {
+    // For each byte value: alone, in an unquoted field, in a quoted field,
+    // after a closing quote, at the start of a line. No trap, and lenient
+    // parsing never fails.
+    var dialects: [Dialect] = seq_new()
+    push(dialects, strata::csv())
+    push(dialects, strict())
+    var t = strata::tsv()
+    t.trim = true
+    t.comments = true
+    t.skip_empty_lines = false
+    push(dialects, t)
+    var p = strata::csv()
+    p.quoting = false
+    push(dialects, p)
+    for d in dialects {
+        for v in 0..256 {
+            let b = v as u8
+            var data: bytes = seq_new()
+            push(data, b)
+            push(data, '\n')
+            push(data, 'x')
+            push(data, b)
+            push(data, 'y')
+            push(data, ',')
+            push(data, '"')
+            push(data, b)
+            push(data, '"')
+            push(data, b)
+            push(data, '\t')
+            push(data, b)
+            let got = dump_whole(d, &data)
+            if std::bytes_find_str(&got, "!no-progress", 0) >= 0 {
+                print(v)
+                return false
+            }
+            if !d.strict && std::bytes_find_str(&got, "!", 0) >= 0 && v != '!' {
+                print(v)
+                return false
+            }
+            let chunked = dump_chunks(d, &data, 1)
+            if !std::bytes_eq(&got, &chunked) {
+                print(v)
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn test_every_byte_value_as_delimiter() -> bool {
+    // Any byte but CR, LF and the quote can be the delimiter.
+    for v in 0..256 {
+        let b = v as u8
+        var d = strict()
+        d.delimiter = b
+        if v == '\n' || v == '\r' || v == '"' {
+            if strata::dialect_ok(&d) {
+                return false
+            }
+            continue
+        }
+        var first: u8 = 'p'
+        if b == first {
+            first = 'q'
+        }
+        var data: bytes = seq_new()
+        push(data, first)
+        push(data, b)
+        push(data, '"')
+        push(data, b)
+        push(data, '"')
+        push(data, b)
+        push(data, '\n')
+        var r = strata::reader_new(d)
+        var rec = strata::record_new()
+        match strata::read_record(&mut r, &data, true, &mut rec) {
+            Row => { }
+            _ => {
+                print(v)
+                return false
+            }
+        }
+        if strata::field_count(&rec) != 3 || !strata::field_eq(&rec, 0, data[0:1]) || !strata::field_eq(&rec, 1, data[1:2]) ||
+            strata::field_len(&rec, 2) != 0 {
+            print(v)
+            return false
+        }
+    }
+    return true
+}
+
+fn test_random_documents_parse_the_same_whole_and_chunked() -> bool {
+    var seed: i64 = 20261214
+    let alphabet = nasty_alphabet()
+    var strict_trim = strict()
+    strict_trim.trim = true
+    strict_trim.comments = true
+    var loose = strata::csv()
+    loose.skip_empty_lines = false
+    loose.max_field_bytes = 6
+    loose.max_fields = 4
+    for k in 0..1500 {
+        let doc = random_bytes(&mut seed, &alphabet, 40)
+        let size = 1 + next(&mut seed) % 7
+        var which = strata::csv()
+        if k % 3 == 1 {
+            which = strict_trim
+        }
+        if k % 3 == 2 {
+            which = loose
+        }
+        let whole = dump_whole(which, &doc)
+        let chunked = dump_chunks(which, &doc, size)
+        if !std::bytes_eq(&whole, &chunked) || std::bytes_find_str(&whole, "!no-progress", 0) >= 0 {
+            print(k)
+            show("document:", &doc)
+            show("whole:", &whole)
+            show("chunked:", &chunked)
+            return false
+        }
+    }
+    return true
+}
+
+fn test_lenient_parse_keeps_every_data_byte_of_an_unquoted_document() -> bool {
+    // With quoting off, each input byte is a delimiter, part of a line end, or
+    // a data byte: the field bytes add up exactly.
+    var seed: i64 = 99
+    let alphabet = nasty_alphabet()
+    var d = strata::csv()
+    d.quoting = false
+    d.skip_empty_lines = false
+    var rec = strata::record_new()
+    for k in 0..300 {
+        let doc = random_bytes(&mut seed, &alphabet, 60)
+        var plain = 0
+        for b in doc {
+            if b != ',' && b != '\n' && b != '\r' {
+                plain = plain + 1
+            }
+        }
+        var r = strata::reader_new(d)
+        var total = 0
+        var going = true
+        while going {
+            match strata::read_record(&mut r, &doc, true, &mut rec) {
+                Row => { total = total + rec.used }
+                End => { going = false }
+                _ => { return false }
+            }
+        }
+        // A document that starts with a byte-order mark loses those 3 bytes.
+        if total != plain && total != plain - 3 {
+            print(k)
+            return false
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------
+
+fn test_write_plain_fields() -> bool {
+    var w = strata::writer_new(strata::csv())
+    var out: bytes = seq_new()
+    let a = strata::write_str(&mut w, &mut out, "a")
+    let b = strata::write_str(&mut w, &mut out, "b c")
+    let c = strata::write_str(&mut w, &mut out, "")
+    let e = strata::end_record(&mut w, &mut out)
+    let f = strata::write_field(&mut w, &mut out, &std::bytes_from_str("x"))
+    let g = strata::end_record(&mut w, &mut out)
+    return a && b && c && e && f && g && is_text(&out, "a,b c,\nx\n")
+}
+
+fn test_write_appends_to_existing_output() -> bool {
+    var w = strata::writer_new(strata::csv())
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "# kept\n")
+    strata::write_str(&mut w, &mut out, "a")
+    strata::end_record(&mut w, &mut out)
+    return is_text(&out, "# kept\na\n")
+}
+
+fn test_write_quotes_delimiter_quote_and_line_ends() -> bool {
+    var w = strata::writer_new(strata::csv())
+    var out: bytes = seq_new()
+    strata::write_str(&mut w, &mut out, "a,b")
+    strata::write_str(&mut w, &mut out, "say \"hi\"")
+    strata::write_str(&mut w, &mut out, "l1\nl2")
+    strata::write_str(&mut w, &mut out, "c\rd")
+    strata::write_str(&mut w, &mut out, "\"")
+    strata::end_record(&mut w, &mut out)
+    return is_text(&out, "\"a,b\",\"say \"\"hi\"\"\",\"l1\nl2\",\"c\rd\",\"\"\"\"\n")
+}
+
+fn test_write_quotes_leading_and_trailing_blanks() -> bool {
+    var w = strata::writer_new(strata::csv())
+    var out: bytes = seq_new()
+    strata::write_str(&mut w, &mut out, " a")
+    strata::write_str(&mut w, &mut out, "a ")
+    strata::write_str(&mut w, &mut out, "\ta")
+    strata::write_str(&mut w, &mut out, "a\t")
+    strata::write_str(&mut w, &mut out, "a b\tc")
+    strata::write_str(&mut w, &mut out, " ")
+    strata::end_record(&mut w, &mut out)
+    return is_text(&out, "\" a\",\"a \",\"\ta\",\"a\t\",a b\tc,\" \"\n")
+}
+
+fn test_write_other_delimiter_leaves_commas_bare() -> bool {
+    var d = strata::csv()
+    d.delimiter = ';'
+    var w = strata::writer_new(d)
+    var out: bytes = seq_new()
+    strata::write_str(&mut w, &mut out, "a,b")
+    strata::write_str(&mut w, &mut out, "c;d")
+    strata::end_record(&mut w, &mut out)
+    var t = strata::writer_new(strata::tsv())
+    strata::write_str(&mut t, &mut out, "a,b")
+    strata::write_str(&mut t, &mut out, "c\td")
+    strata::end_record(&mut t, &mut out)
+    return is_text(&out, "a,b;\"c;d\"\na,b\t\"c\td\"\n")
+}
+
+fn test_write_other_quote_byte() -> bool {
+    var d = strata::csv()
+    d.quote = '\''
+    var w = strata::writer_new(d)
+    var out: bytes = seq_new()
+    strata::write_str(&mut w, &mut out, "it's")
+    strata::write_str(&mut w, &mut out, "say \"hi\"")
+    strata::write_str(&mut w, &mut out, "a,b")
+    strata::end_record(&mut w, &mut out)
+    return is_text(&out, "'it''s',say \"hi\",'a,b'\n")
+}
+
+fn test_write_quote_all() -> bool {
+    var d = strata::csv()
+    d.quote_all = true
+    var w = strata::writer_new(d)
+    var out: bytes = seq_new()
+    strata::write_str(&mut w, &mut out, "a")
+    strata::write_str(&mut w, &mut out, "")
+    strata::write_i64(&mut w, &mut out, 5)
+    strata::write_f64(&mut w, &mut out, 0.5)
+    strata::end_record(&mut w, &mut out)
+    strata::write_str(&mut w, &mut out, "")
+    strata::end_record(&mut w, &mut out)
+    return is_text(&out, "\"a\",\"\",\"5\",\"0.5\"\n\"\"\n")
+}
+
+fn test_write_quote_all_is_ignored_without_quoting() -> bool {
+    var d = strata::csv()
+    d.quote_all = true
+    d.quoting = false
+    var w = strata::writer_new(d)
+    var out: bytes = seq_new()
+    let a = strata::write_str(&mut w, &mut out, "a\"b")
+    let b = strata::write_i64(&mut w, &mut out, 5)
+    let c = strata::write_str(&mut w, &mut out, "x,y")
+    strata::end_record(&mut w, &mut out)
+    return a && b && !c && is_text(&out, "a\"b,5\n")
+}
+
+fn test_write_crlf_line_ends() -> bool {
+    var d = strata::csv()
+    d.crlf = true
+    var w = strata::writer_new(d)
+    var out: bytes = seq_new()
+    strata::write_str(&mut w, &mut out, "a")
+    strata::write_str(&mut w, &mut out, "b")
+    strata::end_record(&mut w, &mut out)
+    strata::write_str(&mut w, &mut out, "c")
+    strata::end_record(&mut w, &mut out)
+    return is_text(&out, "a,b\r\nc\r\n")
+}
+
+fn test_write_single_empty_field_is_quoted() -> bool {
+    var w = strata::writer_new(strata::csv())
+    var out: bytes = seq_new()
+    strata::write_str(&mut w, &mut out, "")
+    strata::end_record(&mut w, &mut out)
+    strata::write_str(&mut w, &mut out, "")
+    strata::write_str(&mut w, &mut out, "")
+    strata::end_record(&mut w, &mut out)
+    strata::write_str(&mut w, &mut out, "")
+    strata::end_record(&mut w, &mut out)
+    return is_text(&out, "\"\"\n,\n\"\"\n") && check(strata::csv(), "\"\"\n,\n\"\"\n", "[]/[][]/[]/")
+}
+
+fn test_write_record_without_fields_is_an_empty_line() -> bool {
+    var w = strata::writer_new(strata::csv())
+    var out: bytes = seq_new()
+    strata::end_record(&mut w, &mut out)
+    strata::write_str(&mut w, &mut out, "a")
+    strata::end_record(&mut w, &mut out)
+    let empty = strata::record_new()
+    let ok = strata::write_record(&mut w, &mut out, &empty)
+    return ok && is_text(&out, "\na\n\n")
+}
+
+fn test_write_quotes_comment_byte_in_first_field_only() -> bool {
+    var d = strata::csv()
+    d.comments = true
+    var w = strata::writer_new(d)
+    var out: bytes = seq_new()
+    strata::write_str(&mut w, &mut out, "#a")
+    strata::write_str(&mut w, &mut out, "#b")
+    strata::end_record(&mut w, &mut out)
+    strata::write_str(&mut w, &mut out, "a#")
+    strata::end_record(&mut w, &mut out)
+    // With comments off the byte is not special.
+    var plain = strata::writer_new(strata::csv())
+    strata::write_str(&mut plain, &mut out, "#a")
+    strata::end_record(&mut plain, &mut out)
+    return is_text(&out, "\"#a\",#b\na#\n#a\n")
+}
+
+fn test_write_quotes_bom_in_first_field_only() -> bool {
+    var w = strata::writer_new(strata::csv())
+    var out: bytes = seq_new()
+    strata::write_str(&mut w, &mut out, "\xEF\xBB\xBFa")
+    strata::write_str(&mut w, &mut out, "\xEF\xBB\xBFb")
+    strata::end_record(&mut w, &mut out)
+    return is_text(&out, "\"\xEF\xBB\xBFa\",\xEF\xBB\xBFb\n") && check_bytes(strata::csv(), &out, "[\xEF\xBB\xBFa][\xEF\xBB\xBFb]/")
+}
+
+fn test_write_i64() -> bool {
+    var w = strata::writer_new(strata::csv())
+    var out: bytes = seq_new()
+    let a = strata::write_i64(&mut w, &mut out, 0)
+    let b = strata::write_i64(&mut w, &mut out, -17)
+    let c = strata::write_i64(&mut w, &mut out, 9223372036854775807)
+    let e = strata::write_i64(&mut w, &mut out, -9223372036854775807 - 1)
+    strata::end_record(&mut w, &mut out)
+    strata::write_i64(&mut w, &mut out, 7)
+    strata::end_record(&mut w, &mut out)
+    return a && b && c && e && is_text(&out, "0,-17,9223372036854775807,-9223372036854775808\n7\n")
+}
+
+fn test_write_f64() -> bool {
+    var w = strata::writer_new(strata::csv())
+    var out: bytes = seq_new()
+    strata::write_f64(&mut w, &mut out, 0.1)
+    strata::write_f64(&mut w, &mut out, 2.0)
+    strata::write_f64(&mut w, &mut out, -1.5)
+    strata::write_f64(&mut w, &mut out, 1.0e21)
+    strata::write_f64(&mut w, &mut out, 1.0 / 0.0)
+    strata::write_f64(&mut w, &mut out, 0.0 / 0.0)
+    strata::end_record(&mut w, &mut out)
+    return is_text(&out, "0.1,2.0,-1.5,1e+21,inf,nan\n")
+}
+
+fn test_write_numbers_read_back_exactly() -> bool {
+    var w = strata::writer_new(strata::csv())
+    var out: bytes = seq_new()
+    var values: [f64] = seq_new()
+    push(values, 0.1)
+    push(values, 1.0 / 3.0)
+    push(values, -2.5e-7)
+    push(values, 1.7976931348623157e308)
+    push(values, 123456789.125)
+    push(values, 0.0)
+    for v in values {
+        strata::write_f64(&mut w, &mut out, v)
+    }
+    strata::write_i64(&mut w, &mut out, -9223372036854775807 - 1)
+    strata::end_record(&mut w, &mut out)
+    var r = strata::reader_new(strict())
+    var rec = strata::record_new()
+    let res = strata::read_record(&mut r, &out, true, &mut rec)
+    for i in 0..len(values) {
+        if !is_f64(strata::field_f64(&rec, i), values[i]) {
+            print(i)
+            return false
+        }
+    }
+    return strata::field_count(&rec) == 7 && is_i64(strata::field_i64(&rec, 6), -9223372036854775807 - 1)
+}
+
+fn test_write_number_quoted_when_the_dialect_needs_it() -> bool {
+    // A digit as the delimiter, and a minus as the comment byte.
+    var d = strata::csv()
+    d.delimiter = '1'
+    var w = strata::writer_new(d)
+    var out: bytes = seq_new()
+    strata::write_i64(&mut w, &mut out, 212)
+    strata::write_i64(&mut w, &mut out, 33)
+    strata::write_f64(&mut w, &mut out, 1.5)
+    strata::end_record(&mut w, &mut out)
+    var c = strata::csv()
+    c.comments = true
+    c.comment = '-'
+    var cw = strata::writer_new(c)
+    strata::write_i64(&mut cw, &mut out, -4)
+    strata::write_i64(&mut cw, &mut out, -5)
+    strata::end_record(&mut cw, &mut out)
+    return is_text(&out, "\"212\"1331\"1.5\"\n\"-4\",-5\n")
+}
+
+fn test_write_record() -> bool {
+    var rec = strata::record_new()
+    strata::record_push_str(&mut rec, "a")
+    strata::record_push_str(&mut rec, "b,c")
+    strata::record_push_str(&mut rec, "")
+    var w = strata::writer_new(strata::csv())
+    var out: bytes = seq_new()
+    let a = strata::write_record(&mut w, &mut out, &rec)
+    let b = strata::write_record(&mut w, &mut out, &rec)
+    return a && b && is_text(&out, "a,\"b,c\",\na,\"b,c\",\n")
+}
+
+fn test_write_record_continues_an_open_record() -> bool {
+    var rec = strata::record_new()
+    strata::record_push_str(&mut rec, "b")
+    strata::record_push_str(&mut rec, "c")
+    var w = strata::writer_new(strata::csv())
+    var out: bytes = seq_new()
+    strata::write_str(&mut w, &mut out, "a")
+    strata::write_record(&mut w, &mut out, &rec)
+    return is_text(&out, "a,b,c\n")
+}
+
+fn test_write_a_record_that_was_read() -> bool {
+    // Reading then writing gives canonical text: quotes only where needed.
+    let data = std::bytes_from_str("\"a\",\"b,c\",\"d\"\"e\",f\r\n\"\"\r\n")
+    var d = strata::csv()
+    var r = strata::reader_new(d)
+    var w = strata::writer_new(d)
+    var rec = strata::record_new()
+    var out: bytes = seq_new()
+    var going = true
+    while going {
+        match strata::read_record(&mut r, &data, true, &mut rec) {
+            Row => { strata::write_record(&mut w, &mut out, &rec) }
+            _ => { going = false }
+        }
+    }
+    return is_text(&out, "a,\"b,c\",\"d\"\"e\",f\n\"\"\n")
+}
+
+fn test_write_without_quoting_refuses_what_it_cannot_represent() -> bool {
+    var d = strata::tsv()
+    d.quoting = false
+    var w = strata::writer_new(d)
+    var out: bytes = seq_new()
+    let a = strata::write_str(&mut w, &mut out, "a\tb")
+    let b = strata::write_str(&mut w, &mut out, "a\nb")
+    let c = strata::write_str(&mut w, &mut out, "a\rb")
+    let e = strata::write_str(&mut w, &mut out, "\xEF\xBB\xBFa")
+    if a || b || c || e || len(out) != 0 || w.fields != 0 {
+        return false
+    }
+    // Quotes, commas and (without trim) blanks are ordinary bytes.
+    let f = strata::write_str(&mut w, &mut out, "say \"hi\", ok")
+    let g = strata::write_str(&mut w, &mut out, " padded ")
+    let h = strata::write_str(&mut w, &mut out, "\xEF\xBB\xBFnot first")
+    strata::end_record(&mut w, &mut out)
+    return f && g && h && is_text(&out, "say \"hi\", ok\t padded \t\xEF\xBB\xBFnot first\n")
+}
+
+fn test_write_without_quoting_refuses_blanks_under_trim_and_comments() -> bool {
+    var d = strata::csv()
+    d.quoting = false
+    d.trim = true
+    d.comments = true
+    var w = strata::writer_new(d)
+    var out: bytes = seq_new()
+    let a = strata::write_str(&mut w, &mut out, " a")
+    let b = strata::write_str(&mut w, &mut out, "a\t")
+    let c = strata::write_str(&mut w, &mut out, "#a")
+    let e = strata::write_str(&mut w, &mut out, "a b")
+    let f = strata::write_str(&mut w, &mut out, "#a")
+    strata::end_record(&mut w, &mut out)
+    return !a && !b && !c && e && f && is_text(&out, "a b,#a\n")
+}
+
+fn test_write_without_quoting_single_empty_field_is_an_empty_line() -> bool {
+    var d = strata::tsv()
+    d.quoting = false
+    d.skip_empty_lines = false
+    var w = strata::writer_new(d)
+    var out: bytes = seq_new()
+    strata::write_str(&mut w, &mut out, "")
+    strata::end_record(&mut w, &mut out)
+    return is_text(&out, "\n") && check_bytes(d, &out, "[]/")
+}
+
+fn test_write_record_without_quoting_is_all_or_nothing() -> bool {
+    var d = strata::tsv()
+    d.quoting = false
+    var rec = strata::record_new()
+    strata::record_push_str(&mut rec, "fine")
+    strata::record_push_str(&mut rec, "has\ttab")
+    var w = strata::writer_new(d)
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "kept\n")
+    let a = strata::write_record(&mut w, &mut out, &rec)
+    strata::record_clear(&mut rec)
+    strata::record_push_str(&mut rec, "fine")
+    strata::record_push_str(&mut rec, "also \"fine\"")
+    let b = strata::write_record(&mut w, &mut out, &rec)
+    return !a && b && is_text(&out, "kept\nfine\talso \"fine\"\n")
+}
+
+fn test_writer_with_bad_dialect_writes_nothing() -> bool {
+    var d = strata::csv()
+    d.quote = ','
+    var w = strata::writer_new(d)
+    var out: bytes = seq_new()
+    var rec = strata::record_new()
+    strata::record_push_str(&mut rec, "a")
+    let a = strata::write_str(&mut w, &mut out, "a")
+    let b = strata::write_i64(&mut w, &mut out, 1)
+    let c = strata::write_f64(&mut w, &mut out, 1.0)
+    let e = strata::end_record(&mut w, &mut out)
+    let f = strata::write_record(&mut w, &mut out, &rec)
+    let g = strata::write_field(&mut w, &mut out, &std::bytes_from_str("a"))
+    return !a && !b && !c && !e && !f && !g && len(out) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Round trips: write, read back, compare
+// ---------------------------------------------------------------------------
+
+fn test_round_trip_default_dialect() -> bool {
+    let recs = random_records(1, 400, &nasty_alphabet(), 5, 6)
+    return round_trip(strata::csv(), strata::csv(), &recs, 0)
+}
+
+fn test_round_trip_read_strictly() -> bool {
+    // What the writer produces is valid for the strict reader.
+    let recs = random_records(2, 400, &nasty_alphabet(), 5, 6)
+    return round_trip(strata::csv(), strict(), &recs, 0)
+}
+
+fn test_round_trip_in_small_buffers() -> bool {
+    let recs = random_records(3, 200, &nasty_alphabet(), 5, 6)
+    return round_trip(strata::csv(), strict(), &recs, 1) && round_trip(strata::csv(), strict(), &recs, 7) &&
+        round_trip(strata::csv(), strata::csv(), &recs, 64)
+}
+
+fn test_round_trip_tsv() -> bool {
+    let recs = random_records(4, 400, &nasty_alphabet(), 5, 6)
+    var d = strata::tsv()
+    d.strict = true
+    return round_trip(d, d, &recs, 0) && round_trip(d, d, &recs, 5)
+}
+
+fn test_round_trip_semicolon_crlf() -> bool {
+    let recs = random_records(5, 400, &nasty_alphabet(), 5, 6)
+    var d = strict()
+    d.delimiter = ';'
+    d.crlf = true
+    return round_trip(d, d, &recs, 0) && round_trip(d, d, &recs, 3)
+}
+
+fn test_round_trip_quote_all() -> bool {
+    let recs = random_records(6, 400, &nasty_alphabet(), 5, 6)
+    var d = strict()
+    d.quote_all = true
+    d.crlf = true
+    return round_trip(d, d, &recs, 0) && round_trip(d, d, &recs, 2)
+}
+
+fn test_round_trip_with_trimming_reader() -> bool {
+    // Leading and trailing blanks survive a trimming reader because the
+    // writer quotes them.
+    let recs = random_records(7, 400, &nasty_alphabet(), 5, 6)
+    var d = strict()
+    d.trim = true
+    return round_trip(d, d, &recs, 0) && round_trip(strata::csv(), d, &recs, 4)
+}
+
+fn test_round_trip_with_comments() -> bool {
+    let recs = random_records(8, 400, &nasty_alphabet(), 5, 6)
+    var d = strict()
+    d.comments = true
+    return round_trip(d, d, &recs, 0) && round_trip(d, d, &recs, 3)
+}
+
+fn test_round_trip_keeping_empty_lines() -> bool {
+    let recs = random_records(9, 400, &nasty_alphabet(), 3, 2)
+    var d = strict()
+    d.skip_empty_lines = false
+    return round_trip(d, d, &recs, 0) && round_trip(d, d, &recs, 1)
+}
+
+fn test_round_trip_single_quote_and_pipe() -> bool {
+    let recs = random_records(10, 400, &nasty_alphabet(), 5, 6)
+    var d = strict()
+    d.quote = '\''
+    d.delimiter = '|'
+    d.comments = true
+    d.comment = ';'
+    d.trim = true
+    return round_trip(d, d, &recs, 0) && round_trip(d, d, &recs, 6)
+}
+
+fn test_round_trip_plain_tsv() -> bool {
+    // Without quoting: any bytes except tab, CR and LF (and a leading
+    // byte-order mark), with empty lines kept so a lone empty field survives.
+    var alphabet: bytes = seq_new()
+    std::append_str(&mut alphabet, ",\" #;'|ab1-.")
+    push(alphabet, 0)
+    push(alphabet, 187)
+    push(alphabet, 255)
+    let recs = random_records(11, 400, &alphabet, 5, 6)
+    var d = strata::tsv()
+    d.quoting = false
+    d.skip_empty_lines = false
+    d.strict = true
+    return round_trip(d, d, &recs, 0) && round_trip(d, d, &recs, 2)
+}
+
+fn test_round_trip_every_byte_value() -> bool {
+    // One record with a field for each byte value, one with all 256 bytes in
+    // a single field, and one with each byte doubled.
+    var recs: [Record] = seq_new()
+    var each = strata::record_new()
+    var all: bytes = seq_new()
+    var doubled = strata::record_new()
+    for v in 0..256 {
+        var one: bytes = seq_new()
+        push(one, v as u8)
+        strata::record_push(&mut each, &one)
+        push(all, v as u8)
+        push(one, v as u8)
+        strata::record_push(&mut doubled, &one)
+    }
+    var whole = strata::record_new()
+    strata::record_push(&mut whole, &all)
+    strata::record_push(&mut whole, &all)
+    push(recs, each)
+    push(recs, whole)
+    push(recs, doubled)
+    var t = strata::tsv()
+    t.trim = true
+    t.comments = true
+    t.strict = true
+    return round_trip(strata::csv(), strict(), &recs, 0) && round_trip(strata::csv(), strict(), &recs, 1) &&
+        round_trip(t, t, &recs, 0) && round_trip(t, t, &recs, 5)
+}
+
+fn test_round_trip_long_fields() -> bool {
+    let recs = random_records(12, 30, &nasty_alphabet(), 4, 3000)
+    return round_trip(strata::csv(), strict(), &recs, 0) && round_trip(strata::csv(), strict(), &recs, 1000)
+}
+
+fn test_round_trip_written_text_is_stable() -> bool {
+    // Writing what was read back gives the same text again.
+    let recs = random_records(13, 200, &nasty_alphabet(), 5, 6)
+    var first: bytes = seq_new()
+    var w = strata::writer_new(strata::csv())
+    for rec in &recs {
+        strata::write_record(&mut w, &mut first, rec)
+    }
+    var second: bytes = seq_new()
+    var w2 = strata::writer_new(strata::csv())
+    var r = strata::reader_new(strict())
+    var rec = strata::record_new()
+    var going = true
+    while going {
+        match strata::read_record(&mut r, &first, true, &mut rec) {
+            Row => { strata::write_record(&mut w2, &mut second, &rec) }
+            End => { going = false }
+            _ => { return false }
+        }
+    }
+    return std::bytes_eq(&first, &second)
+}

@@ -1,0 +1,12 @@
+name:strata
+version:0.1.0
+description:A CSV and TSV reader and writer: RFC 4180 quoting, common dialects, strict or lenient parsing, input in chunks, headers, and typed field access.
+license:MIT OR Apache-2.0
+category:serialization
+keyword:csv
+keyword:tsv
+keyword:rfc4180
+keyword:parser
+keyword:writer
+keyword:streaming
+keyword:tabular

@@ -1,0 +1,165 @@
+// csvstat FILE — summarise a CSV file.
+//
+// Prints the number of records, and for each column its name and, when every
+// non-empty value in it is a number, the minimum, maximum and mean. The first
+// record is the header. The file is read in 64 KiB pieces, so its size does
+// not matter: memory use is one piece plus the largest record.
+//
+// Exit status: 0, 1 when the file cannot be read or is malformed, 2 for a
+// usage error.
+
+use std::append_str
+use std::append_i64_decimal
+use std::append_f64
+
+struct Column {
+    name: bytes,
+    numbers: i64,
+    texts: i64,
+    empties: i64,
+    min: f64,
+    max: f64,
+    sum: f64,
+}
+
+fn zeroed(n: i32) -> bytes {
+    var b: bytes = seq_new()
+    for i in 0..n {
+        push(b, 0)
+    }
+    return b
+}
+
+// Count one data record into the column statistics.
+fn tally(cols: &mut [Column], rec: &strata::Record) {
+    var n = strata::field_count(rec)
+    if n > len(cols) {
+        n = len(cols)
+    }
+    for i in 0..n {
+        if strata::field_len(rec, i) == 0 {
+            cols[i].empties = cols[i].empties + 1
+            continue
+        }
+        match strata::field_f64(rec, i) {
+            Some(x) => {
+                if cols[i].numbers == 0 || x < cols[i].min {
+                    cols[i].min = x
+                }
+                if cols[i].numbers == 0 || x > cols[i].max {
+                    cols[i].max = x
+                }
+                cols[i].sum = cols[i].sum + x
+                cols[i].numbers = cols[i].numbers + 1
+            }
+            None => { cols[i].texts = cols[i].texts + 1 }
+        }
+    }
+}
+
+fn report(records: i64, ragged: i64, cols: &[Column]) {
+    var out: bytes = seq_new()
+    append_str(&mut out, "records: ")
+    append_i64_decimal(&mut out, records)
+    append_str(&mut out, "\ncolumns: ")
+    append_i64_decimal(&mut out, len(cols) as i64)
+    push(out, '\n')
+    if ragged > 0 {
+        append_str(&mut out, "records with another field count than the header: ")
+        append_i64_decimal(&mut out, ragged)
+        push(out, '\n')
+    }
+    for c in &cols {
+        append_str(&mut out, "  ")
+        std::append_bytes(&mut out, &c.name)
+        if c.numbers > 0 && c.texts == 0 {
+            append_str(&mut out, ": min ")
+            append_f64(&mut out, c.min)
+            append_str(&mut out, ", max ")
+            append_f64(&mut out, c.max)
+            append_str(&mut out, ", mean ")
+            append_f64(&mut out, c.sum / (c.numbers as f64))
+            if c.empties > 0 {
+                append_str(&mut out, ", empty ")
+                append_i64_decimal(&mut out, c.empties)
+            }
+        } else {
+            append_str(&mut out, ": not numeric")
+        }
+        push(out, '\n')
+    }
+    let w = fs::write_all(1, &out)
+}
+
+fn main() -> i32 {
+    if args::count() != 2 {
+        let w = fs::write_str(2, "usage: csvstat FILE\n")
+        return 2
+    }
+    var path: bytes = seq_new()
+    let got = args::get(1, &mut path)
+    match fs::open_regular_file_bytes(&path) {
+        Ok(f) => {
+            var buf = zeroed(65536)
+            var r = strata::reader_new(strata::csv())
+            var rec = strata::record_new()
+            var cols: [Column] = seq_new()
+            var have_header = false
+            var records: i64 = 0
+            var ragged: i64 = 0
+            var at_end = false
+            while !at_end {
+                let n = fs::read_file(&f, &mut buf)
+                if n < 0 {
+                    let w = fs::write_str(2, "csvstat: read error\n")
+                    return 1
+                }
+                at_end = n == 0
+                // Every record that is complete in this piece; a record cut
+                // off by the end of the piece is finished by the next call.
+                var more = true
+                while more {
+                    match strata::read_record(&mut r, buf[0:n], at_end, &mut rec) {
+                        Row => {
+                            if !have_header {
+                                have_header = true
+                                for i in 0..strata::field_count(&rec) {
+                                    push(cols, Column { name: strata::field_bytes(&rec, i), numbers: 0, texts: 0, empties: 0, min: 0.0, max: 0.0, sum: 0.0 })
+                                }
+                                if strata::duplicate_column(&rec, false) >= 0 {
+                                    let w = fs::write_str(2, "csvstat: warning: the header repeats a column name\n")
+                                }
+                            } else {
+                                records = records + 1
+                                if strata::field_count(&rec) != len(cols) {
+                                    ragged = ragged + 1
+                                }
+                                tally(&mut cols, &rec)
+                            }
+                        }
+                        NeedMore => { more = false }
+                        End => { more = false }
+                        Failed(e) => {
+                            var msg: bytes = seq_new()
+                            append_str(&mut msg, "csvstat: ")
+                            strata::append_error(&mut msg, e)
+                            push(msg, '\n')
+                            let w = fs::write_all(2, &msg)
+                            return 1
+                        }
+                    }
+                }
+            }
+            report(records, ragged, &cols)
+            return 0
+        }
+        Err(e) => {
+            var msg: bytes = seq_new()
+            append_str(&mut msg, "csvstat: cannot open ")
+            std::append_bytes(&mut msg, &path)
+            push(msg, '\n')
+            let w = fs::write_all(2, &msg)
+            return 1
+        }
+    }
+}
